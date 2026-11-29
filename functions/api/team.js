@@ -10,7 +10,9 @@
 //   ——複製即漂移」）。刻意 import 自同層那支路由檔、不另立一個 `_lib` 模組檔：
 //   `functions/` 底下每多一個檔就多一條可被打到的路徑，而純模組檔沒有 onRequest*
 //   匯出、本機又驗不到 Pages 的路由行為 ⇒ 不新增檔比較保險。
-import { teamNameFor, bearer, json } from './feedback.js';
+import { teamNameFor, bearer, json, isReviewerName } from './feedback.js';
+// C585（U316 第 3 支；M077 癸）：審核者的鑰匙多回 `reviewer: true`（前端第 6 支據此畫翻譯類兩鈕）；
+//   其他鑰匙的回應逐 byte 不變（鍵序 ok、name；不多一個 `reviewer: false`）。
 
 export async function onRequestGet({ request, env }) {
   try {
@@ -18,6 +20,7 @@ export async function onRequestGet({ request, env }) {
     const token = url.searchParams.get('token') || bearer(request);
     const name = teamNameFor(env, token);
     if (!name) return json({ ok: false }, 401, { 'cache-control': 'no-store' });
+    if (isReviewerName(name)) return json({ ok: true, name, reviewer: true }, 200, { 'cache-control': 'no-store' });
     return json({ ok: true, name }, 200, { 'cache-control': 'no-store' });
   } catch (e) {
     return json({ ok: false, err: 'server' }, 500);

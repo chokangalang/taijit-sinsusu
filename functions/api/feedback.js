@@ -132,6 +132,54 @@ export const CARD_CAT = '卡確認';
 export const CARD_ID_MAX = 80;
 const OPT_COLS = ['turnstile', 'card_id'];
 
+// ── C585（U316 第 3 支；M077 §三 C／工項 ⑤、癸）：回報卡點按件的卡號、「不改」件、審核者裁定 ─────────────
+//   合約＝C560 `fb_progress`／C565 `fastlane_hourly`（`CARD_REF_PREFIX`、`CAT_NO_CHANGE` 兩邊同值；
+//   `website/build/test_u316_api.py` 讀兩邊原始碼斷言相等）。
+//   · 回報卡卡號＝`fb:<原 fid>`。以 `fb:` 開頭而格式不合＝400 `bad-card`（下游只認 `fb:`＋數字，認不得＝每日排程
+//     另建一張空卡）。**非 `fb:` 的卡號（M072 裁決卡 `B10` 之類）一字不驗、照舊。**
+//   · 「不改」件（機械類回報卡）：`cat='卡不改'`＋`card_id`＋`note`（理由）。`op`／`fixkind` 伺服器清空（不改＝不改資料）。
+//     誰送都收（不拒收）；受不受理由每小時工作判（非團隊＝不受理，C565）。
+//   · 審核裁定件（翻譯類回報卡兩鈕）：`cat='審核裁定'`＋`card_id`＋`fixkind`＝`准`／`改裁`／`不准`（＝VERDICT_V）；
+//     准、改裁必帶 `after`（定案譯文）；改裁、不准必帶 `note`（理由）。`op` 清空（翻譯類無 op）。
+//     **只有審核者鑰匙能成立**：鑰匙→TEAM_TOKENS 的 name→name 在 REVIEWER_NAMES 內；否則 403 `not-reviewer`、不入列。
+//     ⇒ 下游信任規則：D1 裡 `cat='審核裁定'` 的列＝必由審核者鑰匙送出（站主機看不到名單也判得了）。
+//   · 審核者名單（癸）＝下面這個常數，以 TEAM_TOKENS 的 **name** 為鍵（C585 操作者裁：放碼內、不另設 Cloudflare 變數；
+//     改名單＝PR＋推 web，版控查得到誰何時加減）。站主不在名單（M077 Q10）。空陣列＝無審核者＝兩鈕的件一律 403。
+export const CARD_REF_PREFIX = 'fb:';
+export const CARD_REF_RE = /^fb:[1-9][0-9]{0,11}$/;
+export const CAT_NO_CHANGE = '卡不改';
+export const CAT_REVIEW = '審核裁定';
+export const REVIEWER_NAMES = ['tzuhua'];
+
+export function isReviewerName(name, list) {
+  const l = list || REVIEWER_NAMES;
+  return !!name && l.includes(name);
+}
+
+// → null（照常往下走）或 [HTTP 狀態, err]。會就地清空不改件／裁定件的 `op`（及不改件的 `fixkind`）。純函式＋就地改 rec。
+export function checkCardRec(rec, reviewer) {
+  const cid = rec.card_id || '';
+  if (cid.startsWith(CARD_REF_PREFIX) && !CARD_REF_RE.test(cid)) return [400, 'bad-card'];
+  if (rec.cat === CAT_REVIEW) {
+    if (!reviewer) return [403, 'not-reviewer'];      // 先驗身分：非審核者只看得到這一個錯
+    if (!CARD_REF_RE.test(cid)) return [400, 'bad-card'];
+    const v = rec.fixkind;
+    if (!VERDICT_V.includes(v)) return [400, 'bad-verdict'];
+    if (v !== '不准' && !rec.after.trim()) return [400, 'no-after'];
+    if (v !== '准' && !rec.note.trim()) return [400, 'no-reason'];
+    rec.op = '';
+    return null;
+  }
+  if (rec.cat === CAT_NO_CHANGE) {
+    if (!CARD_REF_RE.test(cid)) return [400, 'bad-card'];
+    if (!rec.note.trim()) return [400, 'no-reason'];
+    rec.op = '';
+    rec.fixkind = '';
+    return null;
+  }
+  return null;
+}
+
 // 例外文字點名了哪幾個「選配欄」不存在（→ 拿掉重寫）；不是缺欄錯＝回空陣列（照舊丟出）。
 export function missingOptCols(e) {
   const m = String((e && e.message) || e || '');
@@ -166,12 +214,24 @@ export const DEDUP_SQL_TEXT = 'SELECT fid FROM feedback'
   + " AND COALESCE(cat,'') = ? AND COALESCE(fixkind,'') = ? AND COALESCE(path,'') = ?"
   + " AND COALESCE(before,'') = ? AND COALESCE(after,'') = ? AND COALESCE(note,'') = ?"
   + " AND received >= datetime('now', ?) ORDER BY fid DESC LIMIT 1";
+// C585：「不改」件與審核裁定件（必帶回報卡卡號）多比 `card_id`＝同一人對**不同卡**送同理由不被吞。
+//   只用在這兩型；`卡確認` 等其餘列照舊走 DEDUP_SQL_TEXT（不比卡號＝既有行為，C585 通報另列）。
+export const DEDUP_SQL_CARD = 'SELECT fid FROM feedback'
+  + " WHERE role = 'team' AND reporter = ? AND id = ? AND (op IS NULL OR op = '')"
+  + " AND COALESCE(cat,'') = ? AND COALESCE(fixkind,'') = ? AND COALESCE(path,'') = ?"
+  + " AND COALESCE(before,'') = ? AND COALESCE(after,'') = ? AND COALESCE(note,'') = ?"
+  + " AND COALESCE(card_id,'') = ?"
+  + " AND received >= datetime('now', ?) ORDER BY fid DESC LIMIT 1";
 
 // → 已存在那列的 fid，或 0（不是重複／查不動）。**永不丟例外**。
 export async function findDuplicate(db, rec) {
   try {
     const win = `-${DEDUP_WINDOW_SEC} seconds`;
-    const st = rec.op
+    const byCard = !rec.op && (rec.cat === CAT_NO_CHANGE || rec.cat === CAT_REVIEW);   // C585
+    const st = byCard
+      ? db.prepare(DEDUP_SQL_CARD).bind(rec.reporter, rec.id, rec.cat, rec.fixkind, rec.path,
+                                        rec.before, rec.after, rec.note, rec.card_id, win)
+      : rec.op
       ? db.prepare(DEDUP_SQL_OP).bind(rec.reporter, rec.id, rec.op, win)
       : db.prepare(DEDUP_SQL_TEXT).bind(rec.reporter, rec.id, rec.cat, rec.fixkind, rec.path,
                                         rec.before, rec.after, rec.note, win);
@@ -224,6 +284,9 @@ export async function onRequestPost({ request, env }) {
     // 空檢查：原本是 `!note && !after`。加上 `!op` 是**放寬**（多收「只有 op、
     // 沒有文字」那一型＝雙擊編輯器產出的樣子），不會多拒收任何原本收得下的列。
     // M072（C463）再放寬一型：`cat==='卡確認'` 且帶 `card_id`（一鍵 ✓、沒有文字也沒有 op）。
+    // C585（U316 第 3 支）：回報卡卡號格式、「不改」件、審核裁定件——在空檢查、去重查詢與寫入之前（擋下＝D1 零讀寫）
+    const cardErr = checkCardRec(rec, isReviewerName(name));
+    if (cardErr) return json({ ok: false, err: cardErr[1] }, cardErr[0]);
     const cardAck = rec.cat === CARD_CAT && !!rec.card_id;
     if (!rec.id || (!rec.note && !rec.after && !rec.op && !cardAck)) {
       return json({ ok: false, err: 'empty' }, 400);
