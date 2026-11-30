@@ -2575,6 +2575,11 @@ async function submitEdit() {
   const kind = s.ours ? 'trans' : !op ? 'desc' : (fixkind === '原書印面本身有誤' ? 'print' : 'fix');
   const card = rec.card_id ? EDIT_CARD : null;
   const sent = await postAndReport(rec, kind, btn);
+  if (sent && card && isFbId(card.id)) {                      // C591：回報卡「修改」送出＝原地已處理（結不結由整點判）
+    FB_DONE.set(card.id, { kind: 'edit', fid: 0 });
+    paintFb();
+    return;
+  }
   if (sent && card && cardOpTouches(card, op, true)) {        // C476：修改動到卡問的字＝記號當場變已處理
     CARD_EDITED.add(card.id);
     paintCards();
@@ -3347,6 +3352,7 @@ async function rerender() {
   PATCHES = [];
   await loadPatches();
   paintCards();                          // M072（C463）：裁決卡記號（團隊模式限定）
+  paintFb();                             // C591（U316 第 5 支）：回報卡記號（團隊模式＋有資料才畫）
 }
 
 // ══ M072／U261（C463）：裁決卡上站——開放卡記號、hover 一鍵結卡 ═══════════════════════════════
@@ -3576,6 +3582,325 @@ function cardEdit(c) {
   if (ctx) ctx.textContent = `${ctx.textContent}｜裁決卡：${c.plain || c.id}`;
 }
 
+// ══ C591（U316 第 5／7 支；M077 §三 C 機械類、§四 工項 ③）：機械類回報卡——卡面與三鈕 ═══════════════════
+// 規格＝協作規畫/M077_待裁回報上站定案_20261119.md §三 C／§三 E；送件合約＝C585 交件通報 §四（第 3 支 API）。
+// ・團隊模式才抓資料、才畫；資料不在（404，或線上 fallback 回 200 `text/html` 首頁）＝零記號（`fbFetchJson`）。
+// ・記號沿 M072 的 `.cardmk`／`.cardpop` 樣式（字「報」，與「疑」分得開）；落點＝`cardHosts`；找不到＝掛標題列並寫原話。
+// ・三鈕：「照提議改（數位化打錯）」（字樣站主定、不得改；只在一鍵資格＝是；一下即送、不彈框）、「修改」
+//   （現成編輯框、多帶卡號；掛標題列的卡＝指格模式：下一次雙擊開的框帶卡號）、「不改」（展開一格、理由必填）。
+// ・「不改」已結卡：結卡日起 0–14 天全顯（理由＋駁的人），第 15 天起不畫；已結卡不出鈕、不帶卡號。
+// ・資料形狀只在 `fbCardOf`／`fbCardsFrom` 兩處（第 4 支產；C591 計畫 §一.1）。
+const FB_PREFIX = 'fb:';                         // ＝functions/api/feedback.js CARD_REF_PREFIX（C585）
+const FB_RE = /^fb:[1-9][0-9]{0,11}$/;           // ＝同檔 CARD_REF_RE
+const FB_CAT_FIX = '原冊改錯字';
+const FB_FIXKIND = '數位化打錯';
+const FB_CAT_NO = '卡不改';                       // ＝feedback.js CAT_NO_CHANGE
+const FB_BTN_ONE = '照提議改（數位化打錯）';       // 站主 2026-11-19 23:28 定（M077 §二）；字樣不得改
+const FB_KEEP_DAYS = 14;                         // M077 Q8：「不改」站面留 14 天
+const FB_POINT_MS = 5 * 60 * 1000;               // 指格模式逾時
+// 改法來源（C560 自裁項 2 的 `op_src`）→ 卡面白話；非 `reporter` 一律不寫成送件人的提議（M077 §三 C）
+const FB_SRC_TEXT = {
+  sched_ai: '改法：每日排程 AI 依回報擬',
+  g3: '改法：程式代寫',
+  reporter: '改法：送件人自己在編輯框送的',
+  unrecorded: '改法：每日排程或程式所擬（舊列未記是哪一種）',
+};
+const FB_SRC_DEFAULT = FB_SRC_TEXT.unrecorded;
+const FB_ERR_TEXT = { 'bad-card': '卡號格式不對，請重新整理頁面再試', 'no-reason': '理由不能空白' };
+let FB_CARDS = [];                               // 本條目的回報卡（已正規化）
+const FB_DONE = new Map();                       // 本次瀏覽自己剛處理的卡：id → {kind:'one'|'no'|'edit', fid}
+let FB_POINT = null;                             // 指格模式：{card, until}
+
+function isFbId(id) { return String(id || '').startsWith(FB_PREFIX); }
+// 讀靜態資料檔：線上不存在之 `data/...` 回 200 `text/html`（首頁 fallback）＝不看狀態碼、看型與能否解析
+async function fbFetchJson(url) {
+  try {
+    const r = await fetch(url, { cache: 'no-store' });
+    if (!r || !r.ok) return null;
+    const ct = String((r.headers && r.headers.get && r.headers.get('content-type')) || '');
+    if (!/json/i.test(ct)) return null;
+    const j = await r.json();
+    return (j && typeof j === 'object') ? j : null;
+  } catch (e) { return null; }
+}
+// 資料合約＝C590 計畫（操作者 2026-11-29 准）§三：`data/reports/{page}.json`（團隊模式才抓）＝
+//   `{page, v, cards: [{id, cls, fids, entry, path, fallback?, block, reporter, received, note, op, op_src, cur,
+//   one_click, why_not: null|{code, text}, ai_opinion?, tag}], recent_nochange?: [...]}`。
+//   `recent_nochange`＝14 天內受理的「不改」卡（{id, cls, entry, path, fallback?, block, reporter, received, note,
+//   why, by, at}；C591 對 C590 的追加需求、操作者 2026-11-29 裁「請 C590 加一鍵」）。
+//   本支只畫 `cls='mech'`（翻譯類＝第 6 支）。下列函式是唯一依賴形狀之處。
+const FB_DATA_V = 'tjss-report-cards-v1';
+function fbDataUrl(page) { return `data/reports/${page}.json`; }
+function fbCardsFrom(j) {
+  if (!j || j.v !== FB_DATA_V || !Array.isArray(j.cards)) return [];
+  const open = j.cards.filter(c => c && c.cls === 'mech').map(c => fbCardOf(c, null));
+  const shut = (Array.isArray(j.recent_nochange) ? j.recent_nochange : [])
+    .filter(c => c && c.cls === 'mech')
+    .map(c => fbCardOf(c, { kind: 'nochange', why: c.why, by: c.by, at: c.at }));
+  return open.concat(shut).filter(Boolean);
+}
+const FB_WHY_TEXT = {                             // why_not.code → 卡面白話（M077 §三 C：無改法／已套不上／被擋＋哪一種）
+  no_op: '無改法',
+  stale: '改法已套不上',
+  hold: '被現行檢查擋下（驗證不過、待處理）',
+  blocked: '被現行檢查擋下',
+};
+function fbWhyText(w) {
+  if (!w || typeof w !== 'object') return '';
+  const head = FB_WHY_TEXT[w.code] || '被現行檢查擋下';
+  return w.text ? `${head}：${w.text}` : head;
+}
+function fbCardOf(c, closed) {
+  if (!c || !FB_RE.test(String(c.id || ''))) return null;
+  let op = c.op || null;
+  if (typeof op === 'string') { try { op = JSON.parse(op); } catch (e) { op = null; } }
+  op = (op && typeof op === 'object' && Array.isArray(op.path)) ? op : null;
+  const path = String(c.path || '');
+  return {
+    id: String(c.id), entry: String(c.entry || ''), path, paths: null,
+    fallback: !path || c.fallback === 'entry',
+    reporter: String(c.reporter || ''), date: String(c.received || '').slice(0, 10), said: String(c.note || ''),
+    op: closed ? null : op, cur: (c.cur === undefined || c.cur === null) ? null : c.cur,
+    opSrc: String(c.op_src || ''), oneClick: !closed && !!op && c.one_click === true,
+    whyNot: fbWhyText(c.why_not),
+    closed: closed ? { kind: closed.kind, why: String(closed.why || ''), by: String(closed.by || ''),
+                       at: String(closed.at || '').slice(0, 10) } : null,
+  };
+}
+// `nav`＝teamnav.js 讀到的清單（`data/reports/index.json`）；清單判不到或機械類開關關＝不抓頁檔（零請求、零記號）
+async function loadFbCards(page, nav) {
+  if (!nav || !nav.live || !nav.live.mech) return [];
+  return fbCardsFrom(await fbFetchJson(fbDataUrl(page))).filter(c => c.entry === entryId);
+}
+function fbVal(v) {                               // op 葉值 → 顯示字
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object' && typeof v.t === 'string') return v.t;    // 整葉型
+  if (typeof v === 'object') return tokDisp(v);                       // token 型
+  return String(v);
+}
+function fbSrcText(src) { return FB_SRC_TEXT[src] || FB_SRC_DEFAULT; }
+function fbShowClosed(c, today) {                 // 「不改」已結卡：0–14 天顯示；其餘不畫
+  if (!c.closed) return false;
+  const age = dayDiff(c.closed.at, today);
+  return Number.isFinite(age) && age >= 0 && age <= FB_KEEP_DAYS;
+}
+function fbQueuedSame(c) {                        // 別人（或重新整理前的自己）已照提議改＝排隊中有同槽同新值之 op
+  if (!c.op) return false;
+  const slot = cardSlotOf(cardOpPath(c.op));
+  const nv = JSON.stringify(c.op.new);
+  return CARD_PENDING_OPS.some(op => cardSlotOf(cardOpPath(op)) === slot && JSON.stringify(op.new) === nv);
+}
+function fbState(c) {
+  if (c.closed) return 'closed';
+  const d = FB_DONE.get(c.id);
+  if (d) return d.kind;
+  return fbQueuedSame(c) ? 'queued' : '';
+}
+const FB_STATE_TEXT = {
+  one: '已照提議改（下一個整點套用；之前可撤回）',
+  no: '已送出不改（下一個整點結卡；之前可撤回）',
+  edit: '已送出修改（下一個整點套用）',
+  queued: '已有人照提議改（下一個整點套用）',
+};
+function fbErrText(j) { return (j && FB_ERR_TEXT[j.err]) ? `送不出去（${FB_ERR_TEXT[j.err]}）` : sendFailText(j); }
+function fbLine(cls, text) {
+  const s = document.createElement('span');
+  s.className = cls;
+  s.textContent = text;
+  return s;
+}
+function fbPop(c, mk) {
+  const pop = document.createElement('span');
+  pop.className = 'cardpop fbpop';
+  pop.appendChild(fbLine('cardplain fbwho', `${c.reporter || '（未署名）'}　${c.date || ''} 提`));
+  pop.appendChild(fbLine('cardplain fbsaid', `「${c.said}」`));
+  if (c.op) {
+    const cur = (c.cur === null) ? c.op.old : c.cur;          // `cur`＝本輪現值（stale 卡≠op.old）
+    pop.appendChild(fbLine('cardplain fbop', `現值 ${fbVal(cur)} → 提議值 ${fbVal(c.op.new)}`));
+    pop.appendChild(fbLine('cardopts fbsrc', fbSrcText(c.opSrc)));
+  }
+  const st = fbState(c);
+  if (st === 'closed') {
+    pop.appendChild(fbLine('cardmsg fbclosed',
+      `不改（${c.closed.by || '?'}　${c.closed.at}）：${c.closed.why}`));
+    return pop;
+  }
+  if (!c.oneClick) pop.appendChild(fbLine('cardopts fbwhynot', `不能一鍵照改：${c.whyNot || '無改法'}`));
+  else if (c.whyNot) pop.appendChild(fbLine('cardopts fbwhynot', `註：${c.whyNot}`));   // C590 §五.2：退卡⑤仍一鍵、附原因
+  const msg = fbLine('cardmsg', st ? (FB_STATE_TEXT[st] || '') : '');
+  if (!st) {
+    if (c.oneClick && c.op) {
+      const one = document.createElement('button');
+      one.type = 'button';
+      one.className = 'fbone';
+      one.textContent = FB_BTN_ONE;
+      one.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); fbOneClick(c, one, msg); });
+      pop.appendChild(one);
+    }
+    const ed = document.createElement('button');
+    ed.type = 'button';
+    ed.className = 'fbedit';
+    ed.textContent = '修改';
+    ed.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); fbEdit(c, msg); });
+    pop.appendChild(ed);
+    const no = document.createElement('button');
+    no.type = 'button';
+    no.className = 'fbno';
+    no.textContent = '不改';
+    no.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); fbNoOpen(c, pop, msg); });
+    pop.appendChild(no);
+  }
+  pop.appendChild(msg);
+  return pop;
+}
+function fbMarker(c, fallback) {
+  const st = fbState(c);
+  const mk = document.createElement('span');
+  mk.className = 'cardmk fbmk' + (st ? ' done' : '') + (fallback ? ' fb' : '');
+  mk.tabIndex = 0;
+  mk.dataset.fbcard = c.id;
+  mk.appendChild(fbLine('cardsym', st === 'closed' ? '不改' : st ? '✓' : '報'));
+  if (fallback) mk.appendChild(fbLine('cardfield', `「${c.said}」`));   // 掛標題列＝寫出原話（不准不畫）
+  const d = FB_DONE.get(c.id);
+  if (d && d.fid && (d.kind === 'one' || d.kind === 'no')) {
+    const w = document.createElement('a');
+    w.href = '#';
+    w.className = 'cardundo';
+    w.textContent = '撤回';
+    w.addEventListener('click', async ev => {               // 頁內兩段式（不用 confirm()；理由見 withdraw）
+      ev.preventDefault(); ev.stopPropagation();
+      if (w.dataset.armed === 'busy') return;
+      if (w.dataset.armed !== '1') {
+        w.dataset.armed = '1'; w.textContent = '再按一次確定撤回';
+        setTimeout(() => { if (w.dataset.armed === '1') { w.dataset.armed = ''; w.textContent = '撤回'; } }, 4000);
+        return;
+      }
+      FB_DONE.delete(c.id);
+      await sendCancels([d.fid], d.kind === 'one' ? FB_CAT_FIX : FB_CAT_NO, c.path || '', w);
+    });
+    mk.appendChild(w);
+  }
+  mk.appendChild(fbPop(c, mk));
+  mk.addEventListener('click', ev => {                      // 手機：點記號展開／收合（桌機 hover 由 CSS）
+    if (ev.target.closest('.cardpop')) return;
+    ev.preventDefault(); ev.stopPropagation();
+    mk.classList.toggle('open');
+  });
+  return mk;
+}
+function fbHosts(c) {
+  if (c.fallback) return [];
+  return cardHosts({ path: c.path, paths: c.paths });
+}
+function paintFb() {
+  const root = $('#entry');
+  if (!TEAM.on || !root || !FB_CARDS.length) return 0;
+  for (const old of root.querySelectorAll('.fbmk')) old.remove();
+  const today = todayISO();
+  let n = 0;
+  for (const c of FB_CARDS) {
+    if (c.closed && !fbShowClosed(c, today)) continue;
+    const hosts = fbHosts(c);
+    if (hosts.length) {
+      hosts[0].insertAdjacentElement('afterend', fbMarker(c, false)); n += 1;
+      continue;
+    }
+    const head = root.querySelector('.entryhead');           // 不准不畫：掛條目標題列
+    if (head) { head.appendChild(fbMarker(c, true)); n += 1; }
+  }
+  return n;
+}
+async function fbPost(rec) {
+  let j = null;
+  try {
+    const r = await fetch('/api/feedback', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, teamAuth()),
+      body: JSON.stringify(rec),
+    });
+    j = await r.json().catch(() => null);
+  } catch (e) { j = null; }
+  return j;
+}
+function fbOneRec(c) {                            // C585 §四：照提議改＝原冊改錯字＋數位化打錯＋卡上 op＋卡號
+  return { source: 'website', ts: new Date().toISOString(), id: entryId, block: '回報卡',
+           path: cardOpPath(c.op), before: fbVal(c.op.old), after: fbVal(c.op.new),
+           note: `照提議改（回報卡 ${c.id}）`, cat: FB_CAT_FIX, fixkind: FB_FIXKIND,
+           op: JSON.stringify(c.op), card_id: c.id, token: TEAM.token };
+}
+function fbNoRec(c, why) {                        // C585 §四：不改＝卡不改＋卡號＋理由；op／fixkind 由伺服器清空
+  return { source: 'website', ts: new Date().toISOString(), id: entryId, block: '回報卡',
+           path: c.path || '', cat: FB_CAT_NO, fixkind: '', note: why, card_id: c.id, token: TEAM.token };
+}
+async function fbOneClick(c, btn, msg) {
+  if (!TEAM.on || !c.oneClick || !c.op || btn.disabled) return;
+  btn.disabled = true;                            // 一下即送：不彈框、不 alert（M077 §三 C）
+  const j = await fbPost(fbOneRec(c));
+  if (!j || !j.ok) { btn.disabled = false; msg.textContent = fbErrText(j); return; }
+  FB_DONE.set(c.id, { kind: 'one', fid: j.fid });
+  paintFb();                                      // 原地已處理＋撤回
+}
+function fbNoOpen(c, pop, msg) {
+  if (!TEAM.on || pop.querySelector('.fbnobox')) return;
+  const box = document.createElement('span');
+  box.className = 'fbnobox';
+  const ta = document.createElement('textarea');
+  ta.className = 'fbnowhy';
+  ta.rows = 2;
+  ta.placeholder = '不改的理由（必填；送件人與團隊看得到，留 14 天）';
+  const send = document.createElement('button');
+  send.type = 'button';
+  send.className = 'fbnosend';
+  send.textContent = '送出不改';
+  send.disabled = true;
+  ta.addEventListener('input', () => { send.disabled = !ta.value.trim(); msg.textContent = ''; });
+  ta.addEventListener('click', ev => ev.stopPropagation());
+  send.addEventListener('click', async ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    const why = ta.value.trim();
+    if (!why) { msg.textContent = '請寫理由'; send.disabled = true; return; }
+    if (send.dataset.busy) return;
+    send.dataset.busy = '1'; send.disabled = true;
+    const j = await fbPost(fbNoRec(c, why));
+    send.dataset.busy = '';
+    if (!j || !j.ok) { send.disabled = false; msg.textContent = fbErrText(j); return; }
+    FB_DONE.set(c.id, { kind: 'no', fid: j.fid });
+    paintFb();
+  });
+  box.appendChild(ta);
+  box.appendChild(send);
+  pop.insertBefore(box, msg);
+  const mk = pop.closest('.cardmk');
+  if (mk) mk.classList.add('open');               // 打字時游標離開也不收合
+  ta.focus();
+}
+function fbEdit(c, msg) {
+  if (!TEAM.on) return;
+  const hosts = fbHosts(c);
+  if (hosts.length) {
+    openEdit(hosts[0]);
+    fbBindEdit(c);
+    return;
+  }
+  // 掛標題列的卡（無落點）＝指格模式（C591 自裁、操作者准）：下一次雙擊開的編輯框帶這張卡的卡號
+  FB_POINT = { card: c, until: Date.now() + FB_POINT_MS };
+  if (msg) msg.textContent = '請雙擊要改的那一格（5 分鐘內；這一格的修改會帶這張回報卡的卡號）';
+}
+function fbBindEdit(c) {
+  EDIT_CARD = c;
+  EDIT_CARD_SLOT = editSlot;                       // 只有這一次開的框帶 card_id（再開別格＝不帶）
+  const ctx = $('#editctx');
+  if (ctx) ctx.textContent = `${ctx.textContent}｜回報卡：${String(c.said || c.id).slice(0, 30)}`;
+}
+function fbPointTake() {                           // dblclick 開框之後呼：指格模式有效＝把這一框綁到卡
+  const p = FB_POINT;
+  FB_POINT = null;
+  if (!p || Date.now() > p.until || !editSlot) return false;
+  fbBindEdit(p.card);
+  return true;
+}
+
 // ── 初始化 ──────────────────────────────────────────────
 async function init() {
   const id = new URLSearchParams(location.search).get('id') || '';
@@ -3599,6 +3924,9 @@ async function init() {
   await teamBoot();
   if (TEAM.on) OPSRC = await loadOpsrc(id.split('-')[0]);
   if (TEAM.on) CARDS = await loadCards(id.split('-')[0]);   // M072（C463）：開放卡（團隊模式才抓）
+  // C591：上方「待處理（N）」（teamnav.js；團隊模式才讀清單）→ 清單在且機械類開＝才抓本頁回報卡
+  const fbNav = (typeof window !== 'undefined' && window.tjssTeamNav) ? await window.tjssTeamNav(TEAM.on) : null;
+  if (TEAM.on) FB_CARDS = await loadFbCards(id.split('-')[0], fbNav);
   const tmix = isBlankKanji(e.head.kanji) ? null
     : mixKanjiParts(e.head.kanji_units, e.head.poj);
   document.title = isBlankKanji(e.head.kanji)
@@ -3608,6 +3936,7 @@ async function init() {
   placeMarkers(e, root);                 // M050 場 1：批注記號須在 DOM 存在之後才放
   await loadPatches();                   // C324：疊加層（定案 §二 14）——對所有人可見，含 queued
   paintCards();                          // M072（C463）：裁決卡記號（團隊模式限定）
+  paintFb();                             // C591：回報卡記號（團隊模式限定）
 
   root.addEventListener('click', ev => {
     if (deferRefClick(ev)) return;       // C335（U124）：團隊模式互見連結延後跳頁
@@ -3642,6 +3971,7 @@ async function init() {
     if (!ev.target.closest('[data-edit]')) return;
     ev.preventDefault();
     openEdit(ev.target);
+    fbPointTake();                       // C591：回報卡指格模式＝這一框帶卡號
   });
   document.addEventListener('keydown', ev => {
     if (ev.target.closest('input, textarea')) return;
