@@ -51,6 +51,37 @@ export const PATCHES_SQL = 'SELECT fid,id,path,op,status,reporter,received FROM 
   + ' ORDER BY fid LIMIT 200';
 
 //
+// ── C603（U353 之二；站主 M079_X10 §四.2）：`reported` 裡的 `卡確認`（✓ 沒問題）列補回卡號 `card_id` ──
+//   病灶：上面 `REPORTED_SQL` 不回卡號 ⇒ 前端 `CARD_ACKED` 只能以 path 認 ⇒ 同條目同 path 兩張卡按一張，
+//   重新整理後兩張都顯示「已有人按」（C597 §五.2）。
+//   做法：`REPORTED_SQL` **逐字不動**；`reported` 有 `cat='卡確認'` 列時才多跑下面這一句，依 fid 把卡號併回那幾列。
+//   · 只回 `fid`、`card_id`（卡號不是送件文字；M072 裁決卡卡號本來就在公開的 data/cards 裡）。
+//   · 卡號空／NULL＝該列不加鍵 ⇒ 沒有 ✓ 列（或 ✓ 列沒卡號）的回應與 C603 之前逐鍵相同。
+//   · 這一句出錯（例：D1 沒有 `card_id` 欄＝`feedback.js` 視為選配欄）＝不併、`reported` 照原樣回＝前端退回以 path 認。
+export const ACK_CARD_SQL = 'SELECT fid,card_id FROM feedback'
+  + " WHERE id = ? AND role = 'team' AND status = 'queued' AND cat = '卡確認'"
+  + " AND card_id IS NOT NULL AND card_id <> ''"
+  + ' ORDER BY fid LIMIT 200';
+
+// → 就地把卡號併進 `reported` 的 `卡確認` 列（純函式＋一次查詢；**永不丟例外**）。
+export async function addAckCardIds(db, id, reported) {
+  if (!reported.some(r => r && r.cat === '卡確認')) return reported;
+  try {
+    const rs = await db.prepare(ACK_CARD_SQL).bind(id).all();
+    const byFid = new Map();
+    for (const x of (rs && rs.results) || []) {
+      if (x && Number.isInteger(x.fid) && x.card_id) byFid.set(x.fid, String(x.card_id));
+    }
+    for (const r of reported) {
+      if (r && r.cat === '卡確認' && byFid.has(r.fid)) r.card_id = byFid.get(r.fid);
+    }
+  } catch (e) {
+    /* 不併＝前端以 path 認（C603 之前的行為） */
+  }
+  return reported;
+}
+
+//
 // ── C438（U246 ④；站主 M069_X4 §三.4）：`trans`＝中譯提議與翻譯意見（**只在帶有效團隊鑰匙時**回）──
 //   該條目 queued、沒有 op 的翻譯類列：`cat=翻譯意見`，或 C332 之前的舊列（`cat` 空／NULL 且 `block=現代化對照`；
 //   這批舊列 `role` 是 NULL＝送件當時還沒有鑰匙制，故**不篩 role**）。積壓約 405 筆（站主口徑）同一通道顯示。
@@ -114,6 +145,7 @@ export async function onRequestGet({ request, env }) {
     } catch (e) {
       reported = [];
     }
+    reported = await addAckCardIds(env.DB, id, reported);   // C603（U353 之二）
     const body = { ok: true, id, patches: rs.results || [], reported };
     if (teamNameFor(env, bearer(request))) {
       try {

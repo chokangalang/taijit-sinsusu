@@ -17,7 +17,8 @@ const IMG_BASE = R2_BASE || 'img/';
 // 一把型鑰匙、無特權角色（站主亦同）。`TEAM.on` 取代舊的 `LOCAL`。
 // ⚠ **鑰匙不賦予直接發布或繞過驗證的權力**（定案 §二 3）：它只讓伺服器蓋 `role='team'`，
 //   送出的 op 照樣要過每小時工作的驗證器與 export gate 才寫得進 canonical。
-const TEAM = { on: false, name: '', token: '' };
+const TEAM = { on: false, name: '', token: '', reviewer: false };   // C597：reviewer＝/api/team 回 reviewer:true
+let TEAM_REVIEWER_SEEN = false;          // C597：最近一次 teamCheck 看到的 reviewer 旗（teamBoot 據此設 TEAM.reviewer）
 const TEAM_KEY = 'tjss_team_token';
 
 // 產 op 用的 v2 原值（`data/opsrc/{page}.json`）；抓不到＝整頁退描述模式。
@@ -1253,6 +1254,7 @@ async function teamCheck(token) {
                           { cache: 'no-store' });
     if (!r.ok) return '';
     const j = await r.json();
+    TEAM_REVIEWER_SEEN = !!(j && j.ok && j.name && j.reviewer === true);   // C597（C585 team.js：審核者多回此鍵）
     return (j && j.ok && j.name) ? String(j.name) : '';
   } catch (e) { return ''; }
 }
@@ -1276,6 +1278,7 @@ async function teamBoot() {
   const name = await teamCheck(tok);
   if (name) {
     TEAM.on = true; TEAM.name = name; TEAM.token = tok;
+    TEAM.reviewer = TEAM_REVIEWER_SEEN;     // C597
   } else {
     // 鑰匙被撤銷（定案 §七：撤那一把重佈署）⇒ 本機那把當場作廢，退回一般讀者
     TEAM.on = false; TEAM.name = ''; TEAM.token = '';
@@ -2292,6 +2295,7 @@ function openEdit(el) {
   }
   resetSendUi($('#editsend'), $('#editcancel'), $('#editsent'));
   $('#editbox').classList.toggle('zhslot', s.ours);
+  { const lb = $('#editzh label.src'); if (lb && lb.dataset.def) lb.textContent = lb.dataset.def; }   // C597：審核模式標籤還原
   $('#editctx').textContent = s.path
     ? `條目 ${entryId}／槽位 ${s.path}`
     : `條目 ${entryId}／欄位 ${s.editPath || '（整條）'}`;
@@ -2474,6 +2478,7 @@ const SENT_KIND_TAIL = {
   print: '印錯件：下一個整點以校改模式上站（原印面記在 orig），站方事後追認。',
   trans: '翻譯意見：由審核者裁決，不會自動改到網站上；裁決前你可以撤回或重送整句。',
   desc: '由審核者判讀後處理。',
+  review: '審核裁定：下一個整點寫進譯檔並發布（記修訂號）；原意見下會出現裁定行；整點前可在卡上撤回。',   // C597
 };
 function sentText(j, kind) {
   const fid = (j && j.fid) ? j.fid : '?';
@@ -2588,6 +2593,7 @@ async function submitEdit() {
 
 // C438：中譯整句提議送出（路徑＋舊值全文＋新值全文；不走快車道、不帶 op）
 async function submitZh(s, btn) {
+  if (FB_REVIEW && FB_REVIEW.slot === s) return submitReview(s, btn);   // C597：審核者兩鈕之「修改」
   const now = String($('#edzhtext').value || '').trim();
   const why = zhProposalErr(s.old, now);
   if (why) { $('#edithint').textContent = why; return; }
@@ -2632,6 +2638,7 @@ async function postAndReport(rec, kind, btn) {
     $('#edithint').textContent = sendFailText(j);
     return false;
   }
+  LAST_POST_FID = (j && Number.isInteger(j.fid)) ? j.fid : 0;   // C597：審核「修改」之撤回用
   markSent(btn, cancelBtn);
   const sent = $('#editsent');
   if (sent) sent.textContent = sentText(j, kind);
@@ -3042,9 +3049,16 @@ async function loadPatches() {
     if (j && j.ok) {
       // M072（C463）：`卡確認`（排隊中的 ✓）不是待校回報＝不畫「已有人回報」，改記成卡的已結狀態
       CARD_ACKED = new Set((j.reported || []).filter(r => r && r.cat === CARD_CAT).map(r => String(r.path || '')));
-      paintReported(j.reported ? j.reported.filter(r => !(r && r.cat === CARD_CAT)) : []);
+      // C603（U353 之二）：帶卡號的 ✓ 列以卡號認；path 集合只收不帶卡號者（舊列／舊 API＝退路，同 C603 之前）
+      CARD_ACKED_IDS = new Set((j.reported || []).filter(r => r && r.cat === CARD_CAT && r.card_id).map(r => String(r.card_id)));
+      if (CARD_ACKED_IDS.size) {
+        CARD_ACKED = new Set((j.reported || []).filter(r => r && r.cat === CARD_CAT && !r.card_id).map(r => String(r.path || '')));
+      }
+      // C597：`審核裁定`（審核者兩鈕之件）同理不是待校回報
+      paintReported(j.reported ? j.reported.filter(r => !(r && (r.cat === CARD_CAT || r.cat === FB_CAT_REVIEW))) : []);
     }
     if (j && j.ok && Array.isArray(j.annots)) paintPendingAnnots(j.annots);   // C427：團隊模式才有這個鍵
+    FB_TRANS_ROWS = (j && j.ok && Array.isArray(j.trans)) ? j.trans : [];      // C597：翻譯類卡依 fid 對提議
     if (j && j.ok && Array.isArray(j.trans)) paintTrans(j.trans);             // C438：同上（中譯提議／翻譯意見）
   } catch (e) { return; }
   const rows = [];
@@ -3369,6 +3383,7 @@ async function rerender() {
 const CARD_CAT = '卡確認';
 let CARDS = [];                        // 本條目的開放卡
 let CARD_ACKED = new Set();            // 排隊中 ✓ 的 path（他人或自己、重新整理後）
+let CARD_ACKED_IDS = new Set();        // C603（U353 之二）：排隊中 ✓ 的卡號（`/api/patches` 有回卡號者）
 const CARD_MINE = new Map();           // 本次瀏覽自己剛按的 ✓：card id → fid（給「撤回」）
 let EDIT_CARD = null;                  // ✎ 開的編輯框屬於哪張卡（submitEdit 據此帶 card_id）
 let EDIT_CARD_SLOT = null;
@@ -3443,6 +3458,7 @@ function cardOpTouches(c, op, withCardId) {
 function cardAckState(c) {
   if (CARD_MINE.has(c.id)) return 'mine';
   if (CARD_EDITED.has(c.id) || CARD_PENDING_OPS.some(op => cardOpTouches(c, op, false))) return 'edited';
+  if (CARD_ACKED_IDS.has(c.id)) return 'other';             // C603（U353 之二）：卡號優先
   const ps = (c.paths && c.paths.length) ? c.paths : [c.path];
   return ps.some(p => p && CARD_ACKED.has(p)) ? 'other' : '';
 }
@@ -3631,11 +3647,14 @@ async function fbFetchJson(url) {
 //   本支只畫 `cls='mech'`（翻譯類＝第 6 支）。下列函式是唯一依賴形狀之處。
 const FB_DATA_V = 'tjss-report-cards-v1';
 function fbDataUrl(page) { return `data/reports/${page}.json`; }
-function fbCardsFrom(j) {
+function fbCardsFrom(j, live) {
   if (!j || j.v !== FB_DATA_V || !Array.isArray(j.cards)) return [];
-  const open = j.cards.filter(c => c && c.cls === 'mech').map(c => fbCardOf(c, null));
+  // C597：`live` 給了＝依兩類開關各自收（翻譯類＝第 6 支）；沒給＝照 C591 只收機械類
+  const mechOn = !live || !!live.mech, transOn = !!live && !!live.trans;
+  const open = j.cards.filter(c => c && ((c.cls === 'mech' && mechOn) || (c.cls === 'trans' && transOn)))
+    .map(c => fbCardOf(c, null));
   const shut = (Array.isArray(j.recent_nochange) ? j.recent_nochange : [])
-    .filter(c => c && c.cls === 'mech')
+    .filter(c => c && c.cls === 'mech' && mechOn)
     .map(c => fbCardOf(c, { kind: 'nochange', why: c.why, by: c.by, at: c.at }));
   return open.concat(shut).filter(Boolean);
 }
@@ -3658,6 +3677,9 @@ function fbCardOf(c, closed) {
   const path = String(c.path || '');
   return {
     id: String(c.id), entry: String(c.entry || ''), path, paths: null,
+    cls: c.cls === 'trans' ? 'trans' : 'mech',                                   // C597
+    fids: (Array.isArray(c.fids) ? c.fids : []).filter(x => Number.isInteger(x) && x > 0),
+    ai: String(c.ai_opinion || ''),
     fallback: !path || c.fallback === 'entry',
     reporter: String(c.reporter || ''), date: String(c.received || '').slice(0, 10), said: String(c.note || ''),
     op: closed ? null : op, cur: (c.cur === undefined || c.cur === null) ? null : c.cur,
@@ -3669,8 +3691,8 @@ function fbCardOf(c, closed) {
 }
 // `nav`＝teamnav.js 讀到的清單（`data/reports/index.json`）；清單判不到或機械類開關關＝不抓頁檔（零請求、零記號）
 async function loadFbCards(page, nav) {
-  if (!nav || !nav.live || !nav.live.mech) return [];
-  return fbCardsFrom(await fbFetchJson(fbDataUrl(page))).filter(c => c.entry === entryId);
+  if (!nav || !nav.live || !(nav.live.mech || nav.live.trans)) return [];   // C597：兩類皆關＝零請求
+  return fbCardsFrom(await fbFetchJson(fbDataUrl(page)), nav.live).filter(c => c.entry === entryId);
 }
 function fbVal(v) {                               // op 葉值 → 顯示字
   if (v == null) return '';
@@ -3701,6 +3723,7 @@ const FB_STATE_TEXT = {
   one: '已照提議改（下一個整點套用；之前可撤回）',
   no: '已送出不改（下一個整點結卡；之前可撤回）',
   edit: '已送出修改（下一個整點套用）',
+  rv: '已送出審核裁定（下一個整點生效；之前可撤回）',   // C597
   queued: '已有人照提議改（下一個整點套用）',
 };
 function fbErrText(j) { return (j && FB_ERR_TEXT[j.err]) ? `送不出去（${FB_ERR_TEXT[j.err]}）` : sendFailText(j); }
@@ -3711,6 +3734,7 @@ function fbLine(cls, text) {
   return s;
 }
 function fbPop(c, mk) {
+  if (c.cls === 'trans') return fbTransPop(c);     // C597
   const pop = document.createElement('span');
   pop.className = 'cardpop fbpop';
   pop.appendChild(fbLine('cardplain fbwho', `${c.reporter || '（未署名）'}　${c.date || ''} 提`));
@@ -3760,10 +3784,10 @@ function fbMarker(c, fallback) {
   mk.className = 'cardmk fbmk' + (st ? ' done' : '') + (fallback ? ' fb' : '');
   mk.tabIndex = 0;
   mk.dataset.fbcard = c.id;
-  mk.appendChild(fbLine('cardsym', st === 'closed' ? '不改' : st ? '✓' : '報'));
+  mk.appendChild(fbLine('cardsym', st === 'closed' ? '不改' : st ? '✓' : (c.cls === 'trans' ? '譯' : '報')));
   if (fallback) mk.appendChild(fbLine('cardfield', `「${c.said}」`));   // 掛標題列＝寫出原話（不准不畫）
   const d = FB_DONE.get(c.id);
-  if (d && d.fid && (d.kind === 'one' || d.kind === 'no')) {
+  if (d && d.fid && (d.kind === 'one' || d.kind === 'no' || d.kind === 'rv')) {   // C597：rv＝審核「修改」
     const w = document.createElement('a');
     w.href = '#';
     w.className = 'cardundo';
@@ -3777,7 +3801,11 @@ function fbMarker(c, fallback) {
         return;
       }
       FB_DONE.delete(c.id);
-      await sendCancels([d.fid], d.kind === 'one' ? FB_CAT_FIX : FB_CAT_NO, c.path || '', w);
+      // C597：翻譯類（審核裁定件）之取消件用 cat＝翻譯意見（同 C438 中譯撤回；API 對 cat＝審核裁定 要求卡號＝取消件會 400）
+      // C603（U353 之一；站主 M079_X10 §四.2）：機械類「不改」之取消件同理改用 cat＝原冊改錯字（API 對 cat＝卡不改
+      //   要求卡號＝取消件不帶卡號會 400 `bad-card`＝撤回送不出）。站主機認取消件只看 fixkind＝取消（`is_cancel`）。
+      await sendCancels([d.fid], c.cls === 'trans' && d.kind !== 'one' ? '翻譯意見' : FB_CAT_FIX,
+                        c.path || '', w);
     });
     mk.appendChild(w);
   }
@@ -3790,6 +3818,7 @@ function fbMarker(c, fallback) {
   return mk;
 }
 function fbHosts(c) {
+  if (c.cls === 'trans') { const p = fbTransPath(c); return p ? zhHostEls(p).slice(0, 1) : []; }   // C597
   if (c.fallback) return [];
   return cardHosts({ path: c.path, paths: c.paths });
 }
@@ -3848,7 +3877,8 @@ function fbNoOpen(c, pop, msg) {
   const ta = document.createElement('textarea');
   ta.className = 'fbnowhy';
   ta.rows = 2;
-  ta.placeholder = '不改的理由（必填；送件人與團隊看得到，留 14 天）';
+  ta.placeholder = c.cls === 'trans' ? '不改的理由（必填；＝裁定「不准」，原意見下會出現這行）'
+    : '不改的理由（必填；送件人與團隊看得到，留 14 天）';
   const send = document.createElement('button');
   send.type = 'button';
   send.className = 'fbnosend';
@@ -3862,7 +3892,7 @@ function fbNoOpen(c, pop, msg) {
     if (!why) { msg.textContent = '請寫理由'; send.disabled = true; return; }
     if (send.dataset.busy) return;
     send.dataset.busy = '1'; send.disabled = true;
-    const j = await fbPost(fbNoRec(c, why));
+    const j = await fbPost(c.cls === 'trans' ? fbReviewNoRec(c, why) : fbNoRec(c, why));   // C597
     send.dataset.busy = '';
     if (!j || !j.ok) { send.disabled = false; msg.textContent = fbErrText(j); return; }
     FB_DONE.set(c.id, { kind: 'no', fid: j.fid });
@@ -3897,8 +3927,156 @@ function fbPointTake() {                           // dblclick 開框之後呼�
   const p = FB_POINT;
   FB_POINT = null;
   if (!p || Date.now() > p.until || !editSlot) return false;
+  if (p.card.cls === 'trans') return fbReviewBind(p.card);   // C597：翻譯卡＝審核模式（須雙擊中譯行）
   fbBindEdit(p.card);
   return true;
+}
+
+// ══ C597（U316 第 6／7 支；M077 §三 C 翻譯類、§四 工項 ⑦）：翻譯類回報卡——審核者兩鈕 ═══════════════════
+// 規格＝M077 §三 C〈翻譯類回報卡〉：既有三行灰字與保留期不動；審核者（`/api/team` 回 `reviewer:true`）另見
+//   「修改」「不改」兩鈕，其他鑰匙（含站主）不見、照舊提意見。送件合約＝C585 第 3 支 API（`cat='審核裁定'`）。
+// ・卡資料＝C590 `data/reports/{page}.json` 之 `cls='trans'`（開關 `live.trans` 開才抓才畫；**現況關＝零變動**）；
+//   卡上無提議譯文 ⇒ 依卡的 `fids` 對 `/api/patches` 的 `trans` 列（FB_TRANS_ROWS）取提議與落點。
+// ・落點：對到的意見列有中譯行路徑＝掛該行旁；沒有＝掛條目標題列並寫原話（不准不畫）。
+// ・「修改」＝現成中譯編輯框之**審核模式**：預填**帶 `{台文|POJ}` 標記的原文**（由 zh＋zh_units 還原，與譯檔
+//   逐字相同＝每小時工作的防舊值比對才對得上；照純文字寫回會掉標記）；定稿（剝標記後）＝提議譯文＝「准」，
+//   否則＝「改裁」（原因必填，寫在框下說明欄）。無落點之卡＝指格模式（雙擊要改的中譯行）。
+// ・「不改」＝沿 C591 展開一格、理由必填＝「不准」。
+const FB_CAT_REVIEW = '審核裁定';                   // ＝feedback.js CAT_REVIEW／fastlane_hourly.CAT_REVIEW
+const FB_REVIEW_MAX = 600;                          // ＝zhProposalErr 上限
+let FB_TRANS_ROWS = [];                             // `/api/patches` 之 `trans`（團隊模式才有）
+let FB_REVIEW = null;                               // 審核模式中的編輯框：{card, slot, raw, prop}
+let LAST_POST_FID = 0;                              // postAndReport 最近一次成功送件之 fid
+
+function isReviewer() { return !!(TEAM.on && TEAM.reviewer === true); }
+function fbTransRow(c) {                            // 卡的 fids 依序對 trans 列；先取有中譯行路徑者
+  const rows = (FB_TRANS_ROWS || []).filter(x => x && (c.fids || []).includes(x.fid));
+  return rows.find(x => ZH_PATH_RE.test(x.path || '')) || rows[0] || null;
+}
+function fbTransPath(c) {
+  const x = fbTransRow(c);
+  return (x && ZH_PATH_RE.test(x.path || '')) ? x.path : '';
+}
+// 站面中譯 → 譯檔原文（帶標記）：zh_units 有 poj 之段寫回 `{字|POJ}`；無 units＝純文字即原文（export parse_zh 之逆）
+function zhRawOf(path) {
+  const v = annResolve(ENTRY, path);
+  if (typeof v !== 'string' || !v) return '';
+  const u = annResolve(ENTRY, path + '_units');
+  if (!Array.isArray(u) || !u.length) return v;
+  return u.map(x => (x && x.poj) ? `{${x.t}|${x.poj}}` : String((x && x.t) || '')).join('');
+}
+function zhPlainOf(raw) { return String(raw || '').replace(/\{([^{}|]+)\|([^{}|]+)\}/g, '$1'); }   // ＝fastlane zh_plain
+// 「修改」之裁定型：提議有譯文且定稿（剝標記）與之逐字相同＝准；其餘＝改裁（原因必填）
+function fbReviewKind(nowRaw, prop) {
+  return (prop && prop.after && zhPlainOf(nowRaw) === String(prop.after)) ? '准' : '改裁';
+}
+function fbReviewErr(oldRaw, nowRaw, kind, note) {
+  if (!nowRaw) return '中譯不得為空。';
+  if (nowRaw === oldRaw) return '沒有改動；要維持原譯請按卡上的「不改」。';
+  if (/[\r\n]/.test(nowRaw)) return '中譯是一行，不得含換行。';
+  if (nowRaw.length > FB_REVIEW_MAX) return `中譯過長（>${FB_REVIEW_MAX} 字元）。`;
+  if (kind === '改裁' && !note) return '定稿與提議不同＝改裁，請在下方說明欄寫原因。';
+  return '';
+}
+function fbReviewRec(o) {                           // C585 §四：審核裁定＝cat 審核裁定＋卡號＋fixkind（准／改裁）＋定稿
+  return { source: 'website', ts: o.ts, id: o.eid, block: '翻譯類回報卡', path: o.path, before: o.old,
+           after: o.now, note: o.note || '', cat: FB_CAT_REVIEW, fixkind: o.kind, card_id: o.card, token: o.token };
+}
+function fbReviewNoRec(c, why) {                    // 不改＝裁定「不准」＋理由；不帶譯文
+  const p = fbTransPath(c);
+  return { source: 'website', ts: new Date().toISOString(), id: entryId, block: '翻譯類回報卡', path: p,
+           before: p ? zhRawOf(p) : '', after: '', note: why, cat: FB_CAT_REVIEW, fixkind: '不准',
+           card_id: c.id, token: TEAM.token };
+}
+function fbTransPop(c) {
+  const pop = document.createElement('span');
+  pop.className = 'cardpop fbpop fbtrans';
+  pop.appendChild(fbLine('cardplain fbwho', `${c.reporter || '（未署名）'}　${c.date || ''} 提（翻譯類）`));
+  if (c.said) pop.appendChild(fbLine('cardplain fbsaid', `「${c.said}」`));
+  const x = fbTransRow(c);
+  if (x && x.after) pop.appendChild(fbLine('cardplain fbop', `提議：${x.after}`));
+  if (c.ai) pop.appendChild(fbLine('cardopts fbai', `AI 複核：${c.ai}`));
+  const st = fbState(c);
+  const msg = fbLine('cardmsg', st ? (FB_STATE_TEXT[st] || '') : '');
+  if (!isReviewer()) {
+    pop.appendChild(fbLine('cardopts fbwhynot', '翻譯類由審核者裁；可照舊提意見'));
+  } else if (!st) {
+    const ed = document.createElement('button');
+    ed.type = 'button';
+    ed.className = 'fbedit fbrvedit';
+    ed.textContent = '修改';
+    ed.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); fbTransEdit(c, msg); });
+    pop.appendChild(ed);
+    const no = document.createElement('button');
+    no.type = 'button';
+    no.className = 'fbno';
+    no.textContent = '不改';
+    no.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); fbNoOpen(c, pop, msg); });
+    pop.appendChild(no);
+  }
+  pop.appendChild(msg);
+  return pop;
+}
+function fbTransEdit(c, msg) {
+  if (!isReviewer()) return;
+  const hosts = fbHosts(c);
+  if (hosts.length) {
+    openEdit(hosts[0]);
+    if (!fbReviewBind(c) && msg) msg.textContent = '這一行開不出中譯編輯框';
+    return;
+  }
+  FB_POINT = { card: c, until: Date.now() + FB_POINT_MS };   // 無落點＝指格模式（同 C591）
+  if (msg) msg.textContent = '請雙擊要改的那一行中譯（5 分鐘內；框內改好送出＝審核裁定）';
+}
+function fbReviewBind(c) {                          // 開好的中譯框 → 審核模式（預填帶標記原文、框頭寫提議）
+  const s = editSlot;
+  if (!isReviewer() || !s || s.mode !== 'zh' || !ZH_PATH_RE.test(s.path || '')) {
+    FB_REVIEW = null;
+    const h = $('#edithint');
+    if (h) h.textContent = '審核裁定只能改中譯行；請重新從卡上按「修改」再雙擊中譯行。';
+    return false;
+  }
+  const raw = zhRawOf(s.path);
+  const x = fbTransRow(c);
+  FB_REVIEW = { card: c, slot: s, raw, prop: x };
+  const ta = $('#edzhtext');
+  if (ta) ta.value = raw;
+  const lb = $('#editzh label.src');
+  if (lb) { lb.dataset.def = lb.dataset.def || lb.textContent;
+            lb.textContent = '中譯（審核模式：框裡是帶 {台文|POJ} 標記的原文；送出＝審核裁定，下一個整點寫進譯檔並發布）'; }
+  const ctx = $('#editctx');
+  if (ctx) ctx.textContent = `${ctx.textContent}｜審核裁定：${String(c.said || c.id).slice(0, 30)}`
+    + (x && x.after ? `｜提議：${x.after}` : '') + (c.ai ? `｜AI：${c.ai.slice(0, 60)}` : '');
+  const h = $('#edithint');
+  if (h) h.textContent = '審核模式：框內是帶 {台文|POJ} 標記的原文，標記請保留。與提議相同＝准；不同＝改裁（原因寫在下方說明欄）。';
+  return true;
+}
+// C597（操作者本機測試後裁）：審核者直接雙擊中譯行＝開的是一般提議框（送出＝翻譯意見、不結卡）。
+//   該行若有待裁翻譯卡＝框頂提示從卡上按「修改」；送件行為不變（審核者仍可另提一般意見）。
+function fbReviewNudge() {
+  const s = editSlot;
+  if (!isReviewer() || !s || s.mode !== 'zh' || (FB_REVIEW && FB_REVIEW.slot === s)) return false;
+  const c = (FB_CARDS || []).find(x => x && x.cls === 'trans' && !fbState(x) && fbTransPath(x) === s.path);
+  if (!c) return false;
+  const h = $('#edithint');
+  if (h) h.textContent = '這一行有待裁的翻譯卡；要裁定請按卡上的「修改」（這個框送出的是一般翻譯意見，不會結卡）。';
+  return true;
+}
+async function submitReview(s, btn) {
+  const r = FB_REVIEW;
+  const now = String($('#edzhtext').value || '').trim();
+  const note = String($('#editnote').value || '').trim();
+  const kind = fbReviewKind(now, r.prop);
+  const why = fbReviewErr(r.raw, now, kind, note);
+  if (why) { $('#edithint').textContent = why; return; }
+  const rec = fbReviewRec({ ts: new Date().toISOString(), eid: entryId, path: s.path, old: r.raw, now, note,
+                            kind, card: r.card.id, token: TEAM.token });
+  LAST_POST_FID = 0;
+  const sent = await postAndReport(rec, 'review', btn);
+  if (!sent) return;
+  FB_DONE.set(r.card.id, { kind: 'rv', fid: LAST_POST_FID });
+  FB_REVIEW = null;
+  paintFb();
 }
 
 // ── 初始化 ──────────────────────────────────────────────
@@ -3972,6 +4150,7 @@ async function init() {
     ev.preventDefault();
     openEdit(ev.target);
     fbPointTake();                       // C591：回報卡指格模式＝這一框帶卡號
+    fbReviewNudge();                     // C597：審核者直接雙擊有待裁翻譯卡的中譯行＝框頂提示從卡上按
   });
   document.addEventListener('keydown', ev => {
     if (ev.target.closest('input, textarea')) return;

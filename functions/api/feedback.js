@@ -215,7 +215,9 @@ export const DEDUP_SQL_TEXT = 'SELECT fid FROM feedback'
   + " AND COALESCE(before,'') = ? AND COALESCE(after,'') = ? AND COALESCE(note,'') = ?"
   + " AND received >= datetime('now', ?) ORDER BY fid DESC LIMIT 1";
 // C585：「不改」件與審核裁定件（必帶回報卡卡號）多比 `card_id`＝同一人對**不同卡**送同理由不被吞。
-//   只用在這兩型；`卡確認` 等其餘列照舊走 DEDUP_SQL_TEXT（不比卡號＝既有行為，C585 通報另列）。
+//   C597（U347；站主 M079_X9 §三）：帶 `card_id` 的 `卡確認`（✓ 沒問題）也走這句＝同一人 10 秒內對同條目、
+//   同 path 的**兩張不同卡**按 ✓ 不再被當重送吞掉（✓ 送件除卡號外逐欄相同）；同一張卡重按仍去重、回原 fid。
+//   不帶卡號的 `卡確認` 與其餘無 op 列照舊走 DEDUP_SQL_TEXT。
 export const DEDUP_SQL_CARD = 'SELECT fid FROM feedback'
   + " WHERE role = 'team' AND reporter = ? AND id = ? AND (op IS NULL OR op = '')"
   + " AND COALESCE(cat,'') = ? AND COALESCE(fixkind,'') = ? AND COALESCE(path,'') = ?"
@@ -227,7 +229,8 @@ export const DEDUP_SQL_CARD = 'SELECT fid FROM feedback'
 export async function findDuplicate(db, rec) {
   try {
     const win = `-${DEDUP_WINDOW_SEC} seconds`;
-    const byCard = !rec.op && (rec.cat === CAT_NO_CHANGE || rec.cat === CAT_REVIEW);   // C585
+    const byCard = !rec.op && (rec.cat === CAT_NO_CHANGE || rec.cat === CAT_REVIEW   // C585
+                               || (rec.cat === CARD_CAT && !!rec.card_id));          // C597（U347）
     const st = byCard
       ? db.prepare(DEDUP_SQL_CARD).bind(rec.reporter, rec.id, rec.cat, rec.fixkind, rec.path,
                                         rec.before, rec.after, rec.note, rec.card_id, win)
