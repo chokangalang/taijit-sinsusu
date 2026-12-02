@@ -3055,7 +3055,10 @@ async function loadPatches() {
         CARD_ACKED = new Set((j.reported || []).filter(r => r && r.cat === CARD_CAT && !r.card_id).map(r => String(r.path || '')));
       }
       // C597：`審核裁定`（審核者兩鈕之件）同理不是待校回報
-      paintReported(j.reported ? j.reported.filter(r => !(r && (r.cat === CARD_CAT || r.cat === FB_CAT_REVIEW))) : []);
+      // C606（U358；站主 M080_X1 §三.1）：機械類卡「不改」（`卡不改`）同理不是待校回報＝不畫「已有人回報」
+      //   （C603 通報 §五.1 病灶）；接在 C597 那段之後另濾一次＝C597 那段字串原樣保留（測試突變錨點）
+      paintReported(j.reported ? j.reported.filter(r => !(r && (r.cat === CARD_CAT || r.cat === FB_CAT_REVIEW)))
+                                           .filter(r => !(r && r.cat === FB_CAT_NO)) : []);
     }
     if (j && j.ok && Array.isArray(j.annots)) paintPendingAnnots(j.annots);   // C427：團隊模式才有這個鍵
     FB_TRANS_ROWS = (j && j.ok && Array.isArray(j.trans)) ? j.trans : [];      // C597：翻譯類卡依 fid 對提議
