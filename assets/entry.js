@@ -2582,6 +2582,7 @@ async function submitEdit() {
   const sent = await postAndReport(rec, kind, btn);
   if (sent && card && isFbId(card.id)) {                      // C591：回報卡「修改」送出＝原地已處理（結不結由整點判）
     FB_DONE.set(card.id, { kind: 'edit', fid: 0 });
+    if (card.cls !== 'trans') fbRemember(card.id, 'edit', LAST_POST_FID);   // C611（U365）甲層（fid 供重新整理後驗）
     paintFb();
     return;
   }
@@ -3035,6 +3036,7 @@ async function cancelAnnot(v, link) {
 
 async function loadPatches() {
   let list = [];
+  FB_SRV = null;                                 // C611（U365）：本輪沒讀到＝不認回、不清本機記憶
   try {
     const r = await fetch('/api/patches?id=' + encodeURIComponent(entryId),
                           { cache: 'no-store', headers: teamAuth() });
@@ -3063,6 +3065,8 @@ async function loadPatches() {
     if (j && j.ok && Array.isArray(j.annots)) paintPendingAnnots(j.annots);   // C427：團隊模式才有這個鍵
     FB_TRANS_ROWS = (j && j.ok && Array.isArray(j.trans)) ? j.trans : [];      // C597：翻譯類卡依 fid 對提議
     if (j && j.ok && Array.isArray(j.trans)) paintTrans(j.trans);             // C438：同上（中譯提議／翻譯意見）
+    // C611（U365）：團隊模式＋有回報卡才算（接在 paintReported 之後＝test_reported_marker F6「呼叫前不看團隊鑰匙」）
+    if (TEAM.on && FB_CARDS.length) FB_SRV = fbSrvFrom(j);
   } catch (e) { return; }
   const rows = [];
   for (const row of list) {
@@ -3716,11 +3720,102 @@ function fbQueuedSame(c) {                        // 別人（或重新整理前
   const nv = JSON.stringify(c.op.new);
   return CARD_PENDING_OPS.some(op => cardSlotOf(cardOpPath(op)) === slot && JSON.stringify(op.new) === nv);
 }
+// ══ C611（U365；站主 M080_X2 §七）：機械類回報卡處理後重新整理＝認回已處理（三鈕不再現）═══════════════
+// 病灶（C606 通報 §二 末）：`FB_DONE` 只在記憶體＝重新整理即失；「不改」「修改」兩類三鈕再現（照提議改已由
+//   `fbQueuedSame` 認、只少撤回）。`/api/patches` 之 `卡不改` 列無卡號、無送件人＝**本支不動 functions/**，分兩層：
+//   甲層（同一裝置）：送出成功另記 localStorage `FB_MEM_KEY`＝{卡號: {e 條目, k 類別, f fid, t 毫秒}}；重新整理後
+//     以本輪伺服器回應驗 fid 仍在排隊（照提議改／修改＝`patches` queued；不改＝`reported` cat=卡不改）＝認回 FB_DONE
+//     （含撤回）；不在了（已套／已結卡／已撤回）＝刪該筆。超過 FB_MEM_DAYS 天之筆順手清。
+//   乙層（不同裝置／清過瀏覽器）：自伺服器回應推——自己送的照提議改（reporter＝本人）＝補回撤回；
+//     `卡不改` 列 path＝本卡 path 且本條目開著的機械類卡只有這張是此 path＝「已有人送出不改」；
+//     排隊 op 落本卡槽且新值≠提議值＝「已有人送出修改」。皆排除本卡來源 fid（`c.fids`）。認不出＝照舊出鈕（＝改前）。
+//   ⚠ `FB_SRV` 只在團隊模式＋有卡時才算、`fbRestore` 只在 `paintFb` 過了同一道之後才跑＝開關關／一般讀者：
+//     不讀也不寫 localStorage、DOM 零變動。⚠ `卡不改` 照舊不交 `paintReported`（C606 U358 濾式原樣不動）。
+const FB_MEM_KEY = 'tjss_fb_done_v1';
+const FB_MEM_DAYS = 3;
+let FB_SRV = null;                               // 本輪 /api/patches 摘要 {q:[{fid,op,reporter}], no:[{fid,path}]}；null＝沒讀到
+function fbMemLoad() {
+  try {
+    const o = JSON.parse(localStorage.getItem(FB_MEM_KEY) || '{}');
+    return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+  } catch (e) { return {}; }
+}
+function fbMemSave(o) {
+  try {
+    if (Object.keys(o).length) localStorage.setItem(FB_MEM_KEY, JSON.stringify(o));
+    else localStorage.removeItem(FB_MEM_KEY);
+  } catch (e) { /* 存不進＝只少甲層，照現行 */ }
+}
+function fbRemember(id, kind, fid) {
+  if (!TEAM.on || !Number.isInteger(fid) || fid <= 0) return;
+  const o = fbMemLoad();
+  o[id] = { e: entryId, k: kind, f: fid, t: Date.now() };
+  fbMemSave(o);
+}
+function fbForget(id) {
+  const o = fbMemLoad();
+  if (id in o) { delete o[id]; fbMemSave(o); }
+}
+function fbSrvFrom(j) {
+  if (!j || !j.ok) return null;
+  const q = [];
+  for (const row of (Array.isArray(j.patches) ? j.patches : [])) {
+    if (!row || row.status !== 'queued' || !Number.isInteger(row.fid)) continue;
+    let op = null;
+    try { op = JSON.parse(row.op); } catch (e) { op = null; }
+    if (op && typeof op === 'object' && Array.isArray(op.path)) q.push({ fid: row.fid, op, reporter: String(row.reporter || '') });
+  }
+  const no = (Array.isArray(j.reported) ? j.reported : [])
+    .filter(r => r && r.cat === FB_CAT_NO && Number.isInteger(r.fid))
+    .map(r => ({ fid: r.fid, path: String(r.path || '') }));
+  return { q, no, at: Date.now() };              // at＝快照時刻：之後才記的本機記憶不拿這份快照驗（見 fbRestore）
+}
+function fbSameNew(c, op) {
+  return !!(c.op && op && cardSlotOf(cardOpPath(op)) === cardSlotOf(cardOpPath(c.op))
+            && JSON.stringify(op.new) === JSON.stringify(c.op.new));
+}
+function fbRestore() {
+  if (!FB_SRV) return;
+  const open = FB_CARDS.filter(c => c && !c.closed && c.cls === 'mech');
+  const byId = new Map(open.map(c => [c.id, c]));
+  const now = Date.now();
+  const mem = fbMemLoad();
+  let dirty = false;
+  for (const id of Object.keys(mem)) {               // 甲層
+    const m = mem[id];
+    if (!m || typeof m !== 'object' || !Number.isInteger(m.f) || !(now - Number(m.t) <= FB_MEM_DAYS * 86400000)) {
+      delete mem[id]; dirty = true; continue;
+    }
+    if (m.e !== entryId) continue;
+    if (Number(m.t) > FB_SRV.at) continue;           // 本次瀏覽剛送出（快照之後）＝FB_DONE 已有、快照驗不到＝不刪
+    const live = byId.has(id) && (m.k === 'no' ? FB_SRV.no.some(r => r.fid === m.f)
+      : (m.k === 'one' || m.k === 'edit') && FB_SRV.q.some(r => r.fid === m.f));
+    if (!live) { delete mem[id]; dirty = true; continue; }
+    if (!FB_DONE.has(id)) FB_DONE.set(id, { kind: m.k, fid: m.f });
+  }
+  if (dirty) fbMemSave(mem);
+  for (const c of open) {                            // 乙層之一：自己送的照提議改（換裝置）＝補回撤回
+    if (FB_DONE.has(c.id) || !c.op || !TEAM.name) continue;
+    const r = FB_SRV.q.find(x => x.reporter === TEAM.name && !c.fids.includes(x.fid) && fbSameNew(c, x.op));
+    if (r) FB_DONE.set(c.id, { kind: 'one', fid: r.fid });
+  }
+}
+function fbSrvState(c) {                             // 乙層之二、三（沒有撤回：分不出是不是自己送的）
+  if (!FB_SRV || c.cls !== 'mech' || c.closed) return '';
+  const same = FB_CARDS.filter(x => x && !x.closed && x.cls === 'mech' && x.path === c.path);
+  if (same.length === 1 && FB_SRV.no.some(r => r.path === c.path)) return 'qno';
+  if (c.fallback || !c.path) return '';
+  const slots = [cardSlotOf(c.path)].concat(c.op ? [cardSlotOf(cardOpPath(c.op))] : []);
+  const hit = FB_SRV.q.some(r => !c.fids.includes(r.fid) && slots.includes(cardSlotOf(cardOpPath(r.op)))
+                                 && !fbSameNew(c, r.op));
+  return hit ? 'qedit' : '';
+}
 function fbState(c) {
   if (c.closed) return 'closed';
   const d = FB_DONE.get(c.id);
   if (d) return d.kind;
-  return fbQueuedSame(c) ? 'queued' : '';
+  if (fbQueuedSame(c)) return 'queued';
+  return fbSrvState(c);                            // C611（U365）乙層
 }
 const FB_STATE_TEXT = {
   one: '已照提議改（下一個整點套用；之前可撤回）',
@@ -3728,6 +3823,8 @@ const FB_STATE_TEXT = {
   edit: '已送出修改（下一個整點套用）',
   rv: '已送出審核裁定（下一個整點生效；之前可撤回）',   // C597
   queued: '已有人照提議改（下一個整點套用）',
+  qno: '已有人送出不改（下一個整點結卡）',            // C611（U365）乙層
+  qedit: '已有人送出修改（下一個整點套用）',          // C611（U365）乙層
 };
 function fbErrText(j) { return (j && FB_ERR_TEXT[j.err]) ? `送不出去（${FB_ERR_TEXT[j.err]}）` : sendFailText(j); }
 function fbLine(cls, text) {
@@ -3804,6 +3901,7 @@ function fbMarker(c, fallback) {
         return;
       }
       FB_DONE.delete(c.id);
+      fbForget(c.id);                                         // C611（U365）：撤回＝清本機記憶
       // C597：翻譯類（審核裁定件）之取消件用 cat＝翻譯意見（同 C438 中譯撤回；API 對 cat＝審核裁定 要求卡號＝取消件會 400）
       // C603（U353 之一；站主 M079_X10 §四.2）：機械類「不改」之取消件同理改用 cat＝原冊改錯字（API 對 cat＝卡不改
       //   要求卡號＝取消件不帶卡號會 400 `bad-card`＝撤回送不出）。站主機認取消件只看 fixkind＝取消（`is_cancel`）。
@@ -3828,6 +3926,7 @@ function fbHosts(c) {
 function paintFb() {
   const root = $('#entry');
   if (!TEAM.on || !root || !FB_CARDS.length) return 0;
+  fbRestore();                                               // C611（U365）：重新整理後認回已處理
   for (const old of root.querySelectorAll('.fbmk')) old.remove();
   const today = todayISO();
   let n = 0;
@@ -3871,6 +3970,7 @@ async function fbOneClick(c, btn, msg) {
   const j = await fbPost(fbOneRec(c));
   if (!j || !j.ok) { btn.disabled = false; msg.textContent = fbErrText(j); return; }
   FB_DONE.set(c.id, { kind: 'one', fid: j.fid });
+  fbRemember(c.id, 'one', j.fid);                 // C611（U365）甲層
   paintFb();                                      // 原地已處理＋撤回
 }
 function fbNoOpen(c, pop, msg) {
@@ -3899,6 +3999,7 @@ function fbNoOpen(c, pop, msg) {
     send.dataset.busy = '';
     if (!j || !j.ok) { send.disabled = false; msg.textContent = fbErrText(j); return; }
     FB_DONE.set(c.id, { kind: 'no', fid: j.fid });
+    if (c.cls !== 'trans') fbRemember(c.id, 'no', j.fid);   // C611（U365）甲層（翻譯類審核件不記）
     paintFb();
   });
   box.appendChild(ta);
