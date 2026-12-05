@@ -3764,11 +3764,39 @@ function fbSrvFrom(j) {
     let op = null;
     try { op = JSON.parse(row.op); } catch (e) { op = null; }
     if (op && typeof op === 'object' && Array.isArray(op.path)) q.push({ fid: row.fid, op, reporter: String(row.reporter || '') });
+    if (q.length && q[q.length - 1].fid === row.fid) q[q.length - 1].card = fbCardRef(row.card_id);   // C623（U367）
   }
   const no = (Array.isArray(j.reported) ? j.reported : [])
     .filter(r => r && r.cat === FB_CAT_NO && Number.isInteger(r.fid))
     .map(r => ({ fid: r.fid, path: String(r.path || '') }));
-  return { q, no, at: Date.now() };              // at＝快照時刻：之後才記的本機記憶不拿這份快照驗（見 fbRestore）
+  // C623（U367）：伺服器有併卡號（團隊模式＋新版 functions/）之 `reported` 列＝卡不改，與卡開的框送出之無 op 修改（描述件）
+  const rc = (Array.isArray(j.reported) ? j.reported : [])
+    .filter(r => r && Number.isInteger(r.fid) && fbCardRef(r.card_id))
+    .map(r => ({ fid: r.fid, card: fbCardRef(r.card_id), no: r.cat === FB_CAT_NO, reporter: String(r.reporter || '') }));
+  for (const r of no) { const x = rc.find(y => y.fid === r.fid); r.card = x ? x.card : ''; }
+  return { q, no, rc, at: Date.now() };          // at＝快照時刻：之後才記的本機記憶不拿這份快照驗（見 fbRestore）
+}
+// ══ C623（U367；站主 M080_X3 §二）：換裝置（或清過瀏覽器）亦認得卡已處理＝卡號優先 ═══════════════════════
+// C611 乙層以格推認不出兩型（C611 通報 §一 末）：①同條目同格兩張以上開著的機械類卡；②掛在標題列的卡被「修改」。
+//   `/api/patches` 帶團隊鑰匙時（C623 起）對回報卡之排隊列併回卡號（`patches`／`reported` 列之 `card_id`；`reported`
+//   另帶 `reporter`）⇒ 本卡有列＝依該列認：自己送的＝認回成與同裝置相同（不改／照提議改＝有撤回）；別人送的＝
+//   「已有人…」三字樣之一。帶**別張卡**卡號之列＝不拿來以格推本卡（`fbSrvNoCard`）。沒帶卡號之列（舊版伺服器、
+//   卡外送件）＝照 C611 以格推，一行不改。狀態字沿 C611，不新增；`卡不改` 照舊不交 `paintReported`（U358）。
+function fbCardRef(v) { const s = String(v || ''); return FB_RE.test(s) ? s : ''; }
+function fbSrvByCard(c) {                            // 本卡之伺服器列 → {k:'no'|'one'|'edit', fid, mine}；無＝null
+  if (!FB_SRV || !c || c.cls !== 'mech' || c.closed) return null;
+  const me = r => !!TEAM.name && r.reporter === TEAM.name;
+  const n = (FB_SRV.rc || []).find(r => r.card === c.id && r.no);
+  if (n) return { k: 'no', fid: n.fid, mine: me(n) };
+  const q = FB_SRV.q.find(r => r.card === c.id && !c.fids.includes(r.fid));
+  if (q) return { k: fbSameNew(c, q.op) ? 'one' : 'edit', fid: q.fid, mine: me(q) };
+  const d = (FB_SRV.rc || []).find(r => r.card === c.id && !r.no && !c.fids.includes(r.fid));
+  if (d) return { k: 'edit', fid: d.fid, mine: me(d) };
+  return null;
+}
+function fbSrvNoCard() {                             // 以格推只看沒帶卡號之列（帶卡號者由 fbSrvByCard 認）
+  if (!FB_SRV) return null;
+  return { q: FB_SRV.q.filter(r => !r.card), no: FB_SRV.no.filter(r => !r.card), at: FB_SRV.at };
 }
 function fbSameNew(c, op) {
   return !!(c.op && op && cardSlotOf(cardOpPath(op)) === cardSlotOf(cardOpPath(c.op))
@@ -3799,8 +3827,14 @@ function fbRestore() {
     const r = FB_SRV.q.find(x => x.reporter === TEAM.name && !c.fids.includes(x.fid) && fbSameNew(c, x.op));
     if (r) FB_DONE.set(c.id, { kind: 'one', fid: r.fid });
   }
+  for (const c of open) {                            // C623（U367）：卡號對得上且是自己送的（換裝置）＝認回成同裝置
+    if (FB_DONE.has(c.id)) continue;
+    const r = fbSrvByCard(c);
+    if (r && r.mine) FB_DONE.set(c.id, { kind: r.k, fid: r.fid });
+  }
 }
-function fbSrvState(c) {                             // 乙層之二、三（沒有撤回：分不出是不是自己送的）
+// C623（U367）：參數 FB_SRV 遮住全域＝以格推只看沒帶卡號之列（函式本體＝C611 原樣）
+function fbSrvState(c, FB_SRV = fbSrvNoCard()) {     // 乙層之二、三（沒有撤回：分不出是不是自己送的）
   if (!FB_SRV || c.cls !== 'mech' || c.closed) return '';
   const same = FB_CARDS.filter(x => x && !x.closed && x.cls === 'mech' && x.path === c.path);
   if (same.length === 1 && FB_SRV.no.some(r => r.path === c.path)) return 'qno';
@@ -3814,6 +3848,8 @@ function fbState(c) {
   if (c.closed) return 'closed';
   const d = FB_DONE.get(c.id);
   if (d) return d.kind;
+  const sv = fbSrvByCard(c);                       // C623（U367）：卡號優先（別人送的；自己送的已由 fbRestore 入 FB_DONE）
+  if (sv) return sv.k === 'no' ? 'qno' : sv.k === 'one' ? 'queued' : 'qedit';
   if (fbQueuedSame(c)) return 'queued';
   return fbSrvState(c);                            // C611（U365）乙層
 }

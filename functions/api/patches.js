@@ -82,6 +82,47 @@ export async function addAckCardIds(db, id, reported) {
 }
 
 //
+// ── C623（U367；站主 M080_X3 §二）：回報卡（`fb:` 卡號）之排隊列補回卡號＝換裝置亦認得卡已處理 ──
+//   病灶（C611 通報 §一 末）：`patches` 列沒有卡號、`卡不改` 列沒有卡號也沒有送件人 ⇒ 前端只能以格（path）推：
+//     ①同條目同格兩張以上開著的機械類卡＝分不出是哪張（不改認不出、修改兩張都被當已處理）；
+//     ②掛在標題列（沒有落點）的卡被「修改」＝op 落在另指之格、對不回這張卡。
+//   做法（照 C603 `addAckCardIds` 樣式）：`PATCHES_SQL`、`REPORTED_SQL` **逐字不動**；**只在帶有效團隊鑰匙時**
+//     多跑下面這一句，依 fid 把卡號併回：`patches` 列多 `card_id`；`reported` 列多 `card_id`＋`reporter`
+//     （團隊暱稱；與 `annots`／`trans` 同為團隊模式限定）。⇒ 一般讀者的回應與 C623 之前逐 byte 相同。
+//   · 只收 `fb:` 開頭之卡號（機械／翻譯類回報卡）；M072 裁決卡之 `卡確認` 卡號照 C603 原路。
+//   · 已有取消件排隊之列不回（`NOT_CANCELLED`，綁值多一個 id）。卡號空／NULL＝不加鍵＝前端退回以格推（C611）。
+//   · 這一句出錯＝不併、其餘照回（永不丟例外）。D1 schema 不動（`card_id`＝第 20 欄，C463 起已有）。
+export const FB_CARD_SQL = 'SELECT fid,card_id,reporter FROM feedback'
+  + " WHERE id = ? AND role = 'team' AND status = 'queued'"
+  + " AND card_id LIKE 'fb:%'"
+  + NOT_CANCELLED
+  + ' ORDER BY fid LIMIT 200';
+
+// → 就地把卡號（與送件人）併進 `patches`／`reported`（一次查詢；**永不丟例外**）。
+export async function addFbCardIds(db, id, patches, reported) {
+  if (!patches.length && !reported.length) return;
+  try {
+    const rs = await db.prepare(FB_CARD_SQL).bind(id, id).all();
+    const byFid = new Map();
+    for (const x of (rs && rs.results) || []) {
+      if (x && Number.isInteger(x.fid) && /^fb:[1-9][0-9]{0,11}$/.test(String(x.card_id || ''))) byFid.set(x.fid, x);
+    }
+    if (!byFid.size) return;
+    for (const r of patches) {
+      if (r && r.status === 'queued' && byFid.has(r.fid)) r.card_id = String(byFid.get(r.fid).card_id);
+    }
+    for (const r of reported) {
+      if (!r || !byFid.has(r.fid)) continue;
+      const x = byFid.get(r.fid);
+      r.card_id = String(x.card_id);
+      r.reporter = String(x.reporter || '');
+    }
+  } catch (e) {
+    /* 不併＝前端以格推（C611 乙層；C623 之前的行為） */
+  }
+}
+
+//
 // ── C438（U246 ④；站主 M069_X4 §三.4）：`trans`＝中譯提議與翻譯意見（**只在帶有效團隊鑰匙時**回）──
 //   該條目 queued、沒有 op 的翻譯類列：`cat=翻譯意見`，或 C332 之前的舊列（`cat` 空／NULL 且 `block=現代化對照`；
 //   這批舊列 `role` 是 NULL＝送件當時還沒有鑰匙制，故**不篩 role**）。積壓約 405 筆（站主口徑）同一通道顯示。
@@ -148,6 +189,7 @@ export async function onRequestGet({ request, env }) {
     reported = await addAckCardIds(env.DB, id, reported);   // C603（U353 之二）
     const body = { ok: true, id, patches: rs.results || [], reported };
     if (teamNameFor(env, bearer(request))) {
+      await addFbCardIds(env.DB, id, body.patches, body.reported);   // C623（U367）：團隊模式限定
       try {
         const r3 = await env.DB.prepare(TEAM_ANNOT_SQL).bind(id).all();
         body.annots = r3.results || [];
