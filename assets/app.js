@@ -380,6 +380,59 @@ function dialGroupHTML(n, open) {
     `<summary class="group-hd">腔口符合（${n} 條）</summary><ul class="dialrows"></ul></details>`;
 }
 
+// ── 內文索引分片載入（U385／C641；站主 M082_X1 §七.2 ㈠；不碰 DOM，node 測試直接跑本尊） ──
+// ・逐片各自 try：一片失敗只記下該片（st.failed），其後各片照載；status＝ready（全到）／partial（部分到）／error（manifest 失敗或一片都沒到）。
+// ・回應要 r.ok＋content-type 含 json＋解得開才算到：線上對不存在之檔名可能回 200＋text/html 首頁（㈡），不得當分片吞下。
+// ・已到之片以檔名記在 st.got；st.entries 每次依 manifest 片序重組＝重新載入不重複入列、順序仍是冊序。
+//   manifest 版本換了（站上重出）＝st.got 清空、整批照新版載，不混兩版。
+// ・opts.reload（按「重新載入內文索引」）：manifest 帶 cache:'no-cache'、分片帶 cache:'reload'＝繞過瀏覽器已存之壞快取。
+const shardResOk = r => !!r && !!r.ok &&
+  /json/i.test(String((r.headers && typeof r.headers.get === 'function' && r.headers.get('content-type')) || ''));
+
+async function loadShards(fetchFn, st, opts) {
+  opts = opts || {};
+  let man;
+  try {
+    const r = await fetchFn('data/search/manifest.json', opts.reload ? { cache: 'no-cache' } : undefined);
+    if (!shardResOk(r)) throw new Error('manifest');
+    man = await r.json();
+  } catch (e) {
+    st.status = 'error';
+    return st;
+  }
+  if (!st.got || st.version !== man.version) { st.got = {}; st.version = man.version; }
+  st.total = man.total || 0;
+  st.files = (man.shards || []).map(s => s.file);
+  const rebuild = () => {
+    const ents = [];
+    let n = 0;
+    for (const f of st.files) {
+      if (!st.got[f]) continue;
+      n += 1;
+      for (const ce of st.got[f]) ents.push(ce);
+    }
+    st.entries = ents;
+    st.done = n;
+  };
+  st.failed = [];
+  for (const f of st.files) {
+    if (st.got[f]) continue;
+    try {
+      const r = await fetchFn('data/search/' + f, opts.reload ? { cache: 'reload' } : undefined);
+      if (!shardResOk(r)) throw new Error('shard');
+      const d = await r.json();
+      st.got[f] = (d && Array.isArray(d.entries)) ? d.entries : [];
+    } catch (e) {
+      st.failed.push(f);
+    }
+    rebuild();
+    if (opts.onShard) opts.onShard();               // 分片到齊一片補一片
+  }
+  rebuild();
+  st.status = !st.failed.length ? 'ready' : (st.done ? 'partial' : 'error');
+  return st;
+}
+
 /* ══════════ 以下 DOM（瀏覽器限定） ══════════ */
 
 if (typeof document !== 'undefined') {
@@ -392,7 +445,7 @@ if (typeof document !== 'undefined') {
   let FORM = '';                        // 詞形 chip 狀態（''＝未啟用）
   let mode = 'fuzzy';
   let timer = null;
-  const CSTATE = { status: 'idle', entries: [], done: 0, total: 0 };   // 內文索引
+  const CSTATE = { status: 'idle', entries: [], done: 0, total: 0, files: [], failed: [] };   // 內文索引（files／failed：U385）
 
   const $q = s => document.querySelector(s);
 
@@ -497,6 +550,7 @@ if (typeof document !== 'undefined') {
   const contentStateText = () => {
     if (CSTATE.status === 'loading') return `內文索引載入中（${CSTATE.done} 片）…`;
     if (CSTATE.status === 'error') return '內文索引載入失敗';
+    if (CSTATE.status === 'partial') return `內文索引不全（已載 ${CSTATE.done}／${CSTATE.files.length} 片）`;   // U385
     return '';
   };
 
@@ -557,6 +611,10 @@ if (typeof document !== 'undefined') {
           if (chits.length > 100) hintLi(ul, '內文僅顯示前 100 條，請縮小關鍵字。');
         } else if ((FORM || (ctx.q && mode === 'fuzzy')) && CSTATE.status === 'error') {
           hintLi(ul, '內文索引載入失敗。<a href="#" id="cretry">重新載入內文索引</a>');
+        }
+        // U385（C641）：部分分片沒到＝有無命中都出提示與重新載入入口
+        if ((FORM || (ctx.q && mode === 'fuzzy')) && CSTATE.status === 'partial') {
+          hintLi(ul, `內文結果不全（${CSTATE.failed.length} 片內文索引未載入）。<a href="#" id="cretry">重新載入內文索引</a>`);
         }
       },
       dial: () => {
@@ -655,22 +713,14 @@ if (typeof document !== 'undefined') {
   };
 
   // ── 內文索引：閒置預抓、逐片漸進、失敗可重試（§4.5） ──
-  const loadContent = async () => {
+  // U385（C641）：逐片獨立、不全可重載、不重複入列＝loadShards（上方，不碰 DOM）
+  const loadContent = async (reload) => {
     if (CSTATE.status === 'loading' || CSTATE.status === 'ready') return;
     CSTATE.status = 'loading';
-    try {
-      const man = await (await fetch('data/search/manifest.json')).json();
-      CSTATE.total = man.total || 0;
-      for (const s of man.shards || []) {
-        const d = await (await fetch('data/search/' + s.file)).json();
-        for (const ce of d.entries || []) CSTATE.entries.push(ce);
-        CSTATE.done += 1;
-        if ($q('#q').value.trim() || FORM) doSearch();   // 分片到齊一片補一片
-      }
-      CSTATE.status = 'ready';
-    } catch (e) {
-      CSTATE.status = 'error';
-    }
+    await loadShards(fetch, CSTATE, {
+      reload: !!reload,
+      onShard: () => { if ($q('#q').value.trim() || FORM) doSearch(); },
+    });
     if ($q('#q').value.trim() || FORM) doSearch();
   };
 
@@ -747,7 +797,7 @@ if (typeof document !== 'undefined') {
       if (ev.target && ev.target.id === 'cretry') {
         ev.preventDefault();
         CSTATE.status = 'idle';
-        loadContent();
+        loadContent(true);                   // U385：繞過壞快取重抓、已到之片不重抓
       }
     });
     if ($q('#reportsend')) {
@@ -778,5 +828,6 @@ if (typeof globalThis !== 'undefined') {
                               formSpanMatch: formSpanMatch,
                               contentFormMatch: contentFormMatch,
                               dialQueryFull: dialQueryFull, dialCollect: dialCollect,
-                              RESULT_GROUPS: RESULT_GROUPS, dialGroupHTML: dialGroupHTML };
+                              RESULT_GROUPS: RESULT_GROUPS, dialGroupHTML: dialGroupHTML,
+                              loadShards: loadShards, shardResOk: shardResOk };   // U385（C641）
 }

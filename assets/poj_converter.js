@@ -4,7 +4,7 @@
 // 提供：parsePoj / pojToKana / kanaToPoj
 // 引擎版本戳（修法三 2026-08-01 起）：與 v2_redo/kana_poj.py 及各內嵌副本必須同值；
 // export_site_data.py 上站複製前對版靠它。改引擎規則＝同批改所有副本＋此戳。
-const ENGINE_VERSION = '2026-09-10';   // M025：ヤ 照印入資料、轉換視同ア（鏡像 ヰ→イ／ヱ→エ；p0959-1-01 シヤウ2 白名單退場）；前版 F1（M008 校對收尾）：F1-DUPVOW 疊母音非法＋F1-LONE 單獨假名限母音(底字)/ンム；與 kana_poj.py 同步
+const ENGINE_VERSION = '2026-12-07';   // U374（C629 Py；C641 U386 JS 同步）：イ段＋アヌ／アツ 不收（U374-IAN／U374-IAT）；前版 2026-09-10 M025：ヤ 照印入資料、轉換視同ア（鏡像 ヰ→イ／ヱ→エ；p0959-1-01 シヤウ2 白名單退場）；前版 F1（M008 校對收尾）：F1-DUPVOW 疊母音非法＋F1-LONE 單獨假名限母音(底字)/ンム；與 kana_poj.py 同步
 const OV = {
   '':   {'a':'ア','i':'イ','u':'ウ','e':'エ','o':'ヲ','oo':'オ','ir':'ウ̄','er':'オ̄'},
   'k':  {'a':'カ','i':'キ','u':'ク','e':'ケ','o':'コ','oo':'コ'},
@@ -338,6 +338,17 @@ function kanaToPoj(kanaStr) {
   return kanaToPojDiag(kanaStr).alive;
 }
 
+// U374（C641 U386）：與 kana_poj.py U374_IROW／U374_TAIL／u374_rule 同表同判式；命中回規則名，否則 null。
+const U374_IROW = new Set(['イ','キ','シ','チ','ニ','ヒ','ミ','リ','ギ','ジ','ビ','ピ']);
+const U374_TAIL = {'ヌ': 'U374-IAN', 'ツ': 'U374-IAT'};
+function u374Rule(tokens) {
+  if (tokens.length === 3 && U374_IROW.has(tokens[0].replace(/̄/g, '').replace(/·/g, ''))
+      && tokens[1] === 'ア' && Object.prototype.hasOwnProperty.call(U374_TAIL, tokens[2])) {
+    return U374_TAIL[tokens[2]];
+  }
+  return null;
+}
+
 // kana → POJ 候選＋死因診斷（M002 §三條 2；K407th；與 kana_poj.py kana_to_poj_diag 同步）。
 // 回 {alive:[...同 kanaToPoj...], killed:[{poj, ascii, rule}, ...]}；killed＝被 illegalRime 黑名單濾掉者
 // （主濾＋修法三後備濾；依 (display, rule) 去重）。不收生成迴圈內排除與 J138-1 入聲濾網（生成約束，非黑名單）。
@@ -553,6 +564,14 @@ function kanaToPojDiag(kanaStr) {
   if (tokens.length === 2 && tokens[0] === 'エ' && (tokens[1] === 'ン' || tokens[1] === 'ク')) {
     // K413rd（站主裁 2026-09-04）：本書假名寫法——零聲母 e＋ng/k 必寫 イエン／イエク；裸 エン／エク＝AI 判讀漏 イ
     for (const c of candidates) killed.push({poj: c.display, ascii: c.ascii, rule: 'K413-KANA1'});
+    candidates.splice(0, candidates.length);
+  }
+  // U374（站主 M080_X5 §三；Py＝C629；JS＝C641 U386 依 M082_X1 §三 同步）：本書假名寫法——「イ段＋アヌ」「イ段＋アツ」不收
+  // （同 K413-KANA1 位階、kana 層規則）。判式逐字照 kana_poj.py u374_rule：token 恰 3 枚、首枚去 ̄／· 後屬イ段、
+  // 次枚 ア、末枚 ヌ（U374-IAN）或 ツ（U374-IAT）。ウ段（ツアヌ）、イ段＋エヌ／エツ 不在此列。
+  const u374 = u374Rule(tokens);
+  if (u374) {
+    for (const c of candidates) killed.push({poj: c.display, ascii: c.ascii, rule: u374});
     candidates.splice(0, candidates.length);
   }
   // F1（M008 校對收尾場站主裁 2026-09-04；與 kana_poj.py 同步）：kana 形規則兩條——
