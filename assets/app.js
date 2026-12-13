@@ -185,13 +185,21 @@ function formMatch(e, ctx, form) {
 
 /* ── 內文搜尋（DESIGN_SEARCH §4）：欄位權重／徽章／掃描／摘錄 ── */
 
+// U384（站主 M083_X1 §五；發包單 M082 v2 第二節第 1 件）：依語種「台→中→日」八級
+//   0 參照詞目（tw 欄 r）／1 例句台文／2 例句 POJ／3 參照註中譯（zh 欄 r）／
+//   4 中譯釋義／5 中譯例句、中譯註／6 日文釋義／7 日文例句、日文註
 function contentWeight(field, tag) {
-  if ((tag || '').charAt(0) === 'r') return 6;                 // 參照
+  const isRef = (tag || '').charAt(0) === 'r';
   const isGloss = /^s\d+$/.test(tag || '');
-  if (field === 'zh') return isGloss ? 0 : 1;                  // 中譯釋義 > 中譯例句/註
-  if (field === 'tw') return 2;                                // 例句台文
-  if (field === 'jp') return isGloss ? 3 : 4;                  // 日釋 > 日文例句/註
-  return 5;                                                    // 例句 POJ
+  if (field === 'tw') return isRef ? 0 : 1;
+  if (field === 'pj') return 2;
+  if (field === 'zh') return isRef ? 3 : (isGloss ? 4 : 5);
+  return isGloss ? 6 : 7;                                      // jp
+}
+
+// 級 → 語種（語種篩選用）：0–2 台、3–5 中、6–7 日
+function contentLang(w) {
+  return w <= 2 ? 'tw' : (w <= 5 ? 'zh' : 'jp');
 }
 
 function contentBadge(field, tag) {
@@ -204,11 +212,12 @@ function contentBadge(field, tag) {
   return '例句POJ';
 }
 
-// 單一內文條目掃描 → 最佳命中 {field, tag, text, pos, len, w} | null
+// 單一內文條目掃描 → 全部命中 [{field, tag, text, pos, len, w, seq}]（無命中＝[]）
 // 路由（§4.3）：漢字→zh/tw/jp 子字串；假名→jp（正規化後）；拉丁→pj plain
+// U384（發包單第二節第 2 件）：所搜之欄裡含查詢字的每一列各一筆；seq＝本條內之列序（同條同級之先後）
 function contentScan(ce, ctx) {
-  let best = null;
-  const take = h => { if (!best || h.w < best.w) best = h; };
+  const out = [];
+  const take = h => { h.seq = out.length; out.push(h); };
   if (ctx.cjk) {
     for (const f of ['zh', 'tw', 'jp']) {
       for (const row of ce[f] || []) {
@@ -217,7 +226,7 @@ function contentScan(ce, ctx) {
                              pos: pos, len: ctx.q.length, w: contentWeight(f, row[0]) });
       }
     }
-    return best;
+    return out;
   }
   if (ctx.kana && ctx.qk) {
     for (const row of ce.jp || []) {
@@ -226,7 +235,7 @@ function contentScan(ce, ctx) {
                w: contentWeight('jp', row[0]) });
       }
     }
-    return best;
+    return out;
   }
   if (ctx.latin && ctx.qplain) {
     for (const row of ce.pj || []) {
@@ -235,10 +244,38 @@ function contentScan(ce, ctx) {
                w: contentWeight('pj', row[0]) });
       }
     }
-    return best;
+    return out;
   }
-  return best;
+  return out;
 }
+
+// U384：內文組命中收集（純函式；不碰 DOM／模式）——排除已在條目組者；先級、再冊序、同條同級依列序
+// entries＝內文索引條目陣列；seenIds＝條目組之 id 集合；ordOf(id)→冊序（無＝1e9）
+function collectContentHits(entries, ctx, seenIds, ordOf) {
+  const hits = [];
+  for (const ce of entries) {
+    if (seenIds.has(ce.id)) continue;
+    const ord = ordOf(ce.id);
+    for (const h of contentScan(ce, ctx)) {
+      hits.push({ id: ce.id, ord: ord, field: h.field, tag: h.tag, text: h.text,
+                  pos: h.pos, len: h.len, w: h.w, seq: h.seq });
+    }
+  }
+  hits.sort((a, b) => (a.w - b.w) || (a.ord - b.ord) || (a.seq - b.seq));
+  return hits;
+}
+
+// U384：內文組之畫法（純函式）——lang＝''（全部）／'tw'／'zh'／'jp'；expanded＝已按「顯示其餘」
+// → {n＝該畫的筆數（篩選後）, rows＝要畫的列, rest＝還沒畫的筆數}
+const CONTENT_CAP = 100;
+function contentView(chits, lang, expanded) {
+  const all = lang ? chits.filter(h => contentLang(h.w) === lang) : chits;
+  const rows = expanded ? all : all.slice(0, CONTENT_CAP);
+  return { n: all.length, rows: rows, rest: all.length - rows.length };
+}
+function contentHeadText(n) { return `內文符合（${n} 筆）`; }
+function contentMoreText(n) { return `顯示其餘 ${n} 筆`; }
+const CONTENT_LANGS = [['tw', '只看台文'], ['zh', '只看中譯'], ['jp', '只看日文']];
 
 /* ── 內文詞形命中（DESIGN_SEARCH §5.4）：例句 POJ 疊詞片段 ── */
 
@@ -445,6 +482,11 @@ if (typeof document !== 'undefined') {
   let FORM = '';                        // 詞形 chip 狀態（''＝未啟用）
   let mode = 'fuzzy';
   let timer = null;
+  // U384：內文組之展開與語種篩選。CEXP_KEY＝查詢字＋詞形＋模式，一變就收回前 100 筆（篩選一變亦收回）
+  let CEXPAND = false;
+  let CEXP_KEY = '';
+  let CLANG = '';                       // ''＝不篩／'tw'／'zh'／'jp'；只在一般查詢模糊模式之漢字查詢顯示與套用
+  let LAST_RENDER = null;               // 最近一次 render 之引數（按展開／篩選時重畫用）
   const CSTATE = { status: 'idle', entries: [], done: 0, total: 0, files: [], failed: [] };   // 內文索引（files／failed：U385）
 
   const $q = s => document.querySelector(s);
@@ -556,6 +598,7 @@ if (typeof document !== 'undefined') {
 
   // ── 主渲染：條目組（現行邏輯）＋內文組（§4.4 分組不混排）＋腔口組（§4.6，最後一組、預設收合） ──
   const render = (list, ctx, chits, dhits, dfull) => {
+    LAST_RENDER = [list, ctx, chits, dhits, dfull];
     const ul = $q('#results');
     const st = $q('#stats');
     ul.innerHTML = '';
@@ -597,18 +640,59 @@ if (typeof document !== 'undefined') {
       },
       content: () => {
         if (chits && chits.length) {
+          // U384：語種篩選只在一般查詢模糊模式之漢字查詢（假名／拉丁只搜一欄＝不顯示、不套用；操作者 C667 裁）
+          const showLang = !FORM && mode === 'fuzzy' && !!ctx.cjk;
+          const lang = showLang ? CLANG : '';
+          const v = contentView(chits, lang, CEXPAND);
           const hd = document.createElement('li');
           hd.className = 'group-hd';
-          hd.textContent = `內文符合（${chits.length} 條）`;
+          hd.textContent = contentHeadText(v.n);
           ul.appendChild(hd);
+          if (showLang) {
+            const fl = document.createElement('li');
+            fl.className = 'clangs';
+            const box = document.createElement('div');
+            box.className = 'chips';
+            for (const [k, label] of CONTENT_LANGS) {
+              const b = document.createElement('button');
+              b.type = 'button';
+              b.dataset.clang = k;
+              b.textContent = label;
+              if (k === CLANG) b.className = 'on';
+              b.addEventListener('click', () => {
+                CLANG = CLANG === k ? '' : k;            // 再按一次＝取消
+                CEXPAND = false;                         // 篩選一變＝回到前 100 筆
+                if (LAST_RENDER) render(...LAST_RENDER);
+              });
+              box.appendChild(b);
+            }
+            fl.appendChild(box);
+            ul.appendChild(fl);
+          }
           const cfrag = document.createDocumentFragment();
-          for (const h of chits.slice(0, 100)) {
+          for (const h of v.rows) {
             const li = document.createElement('li');
             li.innerHTML = contentRowHTML(h);
             cfrag.appendChild(li);
           }
           ul.appendChild(cfrag);
-          if (chits.length > 100) hintLi(ul, '內文僅顯示前 100 條，請縮小關鍵字。');
+          if (v.rest > 0) {
+            const ml = document.createElement('li');
+            ml.className = 'hint cmore';
+            const box = document.createElement('div');
+            box.className = 'chips';
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.id = 'cmore';
+            b.textContent = contentMoreText(v.rest);
+            b.addEventListener('click', () => {
+              CEXPAND = true;
+              if (LAST_RENDER) render(...LAST_RENDER);
+            });
+            box.appendChild(b);
+            ml.appendChild(box);
+            ul.appendChild(ml);
+          }
         } else if ((FORM || (ctx.q && mode === 'fuzzy')) && CSTATE.status === 'error') {
           hintLi(ul, '內文索引載入失敗。<a href="#" id="cretry">重新載入內文索引</a>');
         }
@@ -640,23 +724,14 @@ if (typeof document !== 'undefined') {
     for (const g of RESULT_GROUPS) groups[g]();
   };
 
-  // ── 內文命中收集（模糊模式限定；排除已在條目組者；欄位權重→冊序） ──
+  // ── 內文命中收集（模糊模式限定；排除已在條目組者；八級→冊序→列序；每處一筆＝U384） ──
   const collectContent = (ctx, seenIds) => {
     if (mode !== 'fuzzy' || FORM || !ctx.q || ctx.idQ) return [];
     if (!CSTATE.entries.length) return [];
-    const hits = [];
-    for (const ce of CSTATE.entries) {
-      if (seenIds.has(ce.id)) continue;
-      const h = contentScan(ce, ctx);
-      if (h) {
-        const rec = BYID.get(ce.id);
-        hits.push({ id: ce.id, ord: rec ? rec.ord : 1e9,
-                    field: h.field, tag: h.tag, text: h.text,
-                    pos: h.pos, len: h.len, w: h.w });
-      }
-    }
-    hits.sort((a, b) => (a.w - b.w) || (a.ord - b.ord));
-    return hits;
+    return collectContentHits(CSTATE.entries, ctx, seenIds, id => {
+      const rec = BYID.get(id);
+      return rec ? rec.ord : 1e9;
+    });
   };
 
   const syncURL = (qRaw, effForm) => {
@@ -679,6 +754,9 @@ if (typeof document !== 'undefined') {
     const ctx = buildQueryCtx(fq.form ? fq.rest : raw);
     syncURL(raw, effForm);
     updateChips(effForm);
+    // U384：查詢字、詞形或模式一變＝內文組回到前 100 筆（分片陸續到齊之重畫鍵不變＝保持展開）
+    const ckey = [(fq.form ? fq.rest : raw).trim(), effForm, mode].join('\u0001');
+    if (ckey !== CEXP_KEY) { CEXP_KEY = ckey; CEXPAND = false; }
     if (effForm) {
       const hits = [];
       for (const e of INDEX) {
@@ -824,6 +902,10 @@ if (typeof globalThis !== 'undefined') {
                               parseFormQuery: parseFormQuery, expandIterK: expandIterK,
                               formMatch: formMatch, contentWeight: contentWeight,
                               contentBadge: contentBadge, contentScan: contentScan,
+                              contentLang: contentLang, collectContentHits: collectContentHits,   // U384（C667）
+                              contentView: contentView, contentHeadText: contentHeadText,
+                              contentMoreText: contentMoreText, CONTENT_LANGS: CONTENT_LANGS,
+                              CONTENT_CAP: CONTENT_CAP,
                               snippet: snippet, normKanaQ: normKanaQ,
                               formSpanMatch: formSpanMatch,
                               contentFormMatch: contentFormMatch,
