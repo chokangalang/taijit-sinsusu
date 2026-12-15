@@ -2344,6 +2344,7 @@ function openEdit(el) {
     $('#editdesctext').value = '';
   }
   showPane(s.mode);
+  zhRefReset();                                    // C675（U407）：中譯一併改（非參照改字＝藏）
   $('#editbox').classList.add('on');
   const first = { syl: '#edkana', leaf: '#editnew', sep: '#edsepbtns', dial: '#eddialbtns', desc: '#editdesctext',
                   whole: '#edwtext', zh: '#edzhtext' }[s.mode];
@@ -2408,6 +2409,120 @@ function sylToken() {
   if ('nasal' in out) out.nasal = $('#ednasal').checked;
   if ('asp' in out) out.asp = $('#edasp').checked;
   return out;
+}
+
+// ══ C675（U407；站主 M083_X6 §五 採丁；附件 C664 U407 §七）：日譯參照字改字時「中譯一併改」 ══════════════
+// 日譯欄（義項 `senses[i].gloss.jp`、例句 `senses[i].examples[j].jp`）在「…參照」子句裡改一字（或一詞），且同欄
+//   中譯「參見／參照…條」段內恰有一處舊字 ⇒ 編輯框帶出中譯與預填改法，勾選「中譯一併改」**預設勾**（回函 §五.1）。
+//   勾著送出＝op 多帶 `zh`＝{path, from, to, before}；快車道（fastlane_hourly.zh_ref_apply）再過三條機械檢查，
+//   全過才與日譯同輪寫譯檔、記 rid；不過＝日譯照收、中譯不動。不勾＝照現路（要改中譯另報翻譯意見）。
+//   義項層標記體（`zh_units` 有值）＝zh_resync 本會自動重對＝不帶出（防同一改兩路）。元素開框時才建（entry.html 不加）。
+const REF_ZH_SEG_RE = /(?:參見|參照)[^（）。]*?條/g;
+const REF_CHANGE_MAX = 6;
+// 日譯改前後值（字串葉，或整葉 {t, r, a} 取 t）→ [舊字, 新字] 或 null。＝fastlane_hourly.ref_change 同一判式（碼位）。
+function refChange(oldV, newV) {
+  const ot = (oldV && typeof oldV === 'object') ? oldV.t : oldV;
+  const nt = (newV && typeof newV === 'object') ? newV.t : newV;
+  if (typeof ot !== 'string' || typeof nt !== 'string' || ot === nt) return null;
+  const o = Array.from(ot), n = Array.from(nt);
+  let p = 0;
+  while (p < Math.min(o.length, n.length) && o[p] === n[p]) p++;
+  let q = 0;
+  while (q < Math.min(o.length, n.length) - p && o[o.length - 1 - q] === n[n.length - 1 - q]) q++;
+  const fr = o.slice(p, o.length - q).join(''), to = n.slice(p, n.length - q).join('');
+  if (!fr || !to || cpLen(fr) > REF_CHANGE_MAX || cpLen(to) > REF_CHANGE_MAX) return null;
+  if (/[（）。、]/.test(fr + to) || (fr + to).indexOf('參照') >= 0) return null;
+  if (!/^[^（）。]*參照/.test(o.slice(o.length - q).join(''))) return null;
+  return [fr, to];
+}
+function zhRefSlot(pathStr) {
+  let m = /^senses\[(\d+)\]\.gloss\.jp$/.exec(pathStr || '');
+  if (m) return { zp: `senses[${m[1]}].zh`, si: +m[1], xi: null };
+  m = /^senses\[(\d+)\]\.examples\[(\d+)\]\.jp$/.exec(pathStr || '');
+  if (m) return { zp: `senses[${m[1]}].examples[${m[2]}].zh`, si: +m[1], xi: +m[2] };
+  return null;
+}
+// 純函式（測試直接呼）：→ null 或 {path, from, to, before, after}
+function zhRefProposal(pathStr, oldV, newV, zh, marked) {
+  const sl = zhRefSlot(pathStr);
+  if (!sl) return null;
+  const rc = refChange(oldV, newV);
+  if (!rc) return null;
+  const [fr, to] = rc;
+  if (typeof zh !== 'string' || !zh) return null;
+  if (sl.xi === null && marked) return null;
+  const segs = Array.from(zh.matchAll(REF_ZH_SEG_RE), g => [g.index, g.index + g[0].length]);
+  const hits = [];
+  for (let k = zh.indexOf(fr); k >= 0; k = zh.indexOf(fr, k + 1)) {
+    if (segs.some(([a, b]) => a <= k && k + fr.length <= b)) hits.push(k);
+  }
+  if (hits.length !== 1) return null;
+  const k = hits[0];
+  return { path: sl.zp, from: fr, to, before: zh, after: zh.slice(0, k) + to + zh.slice(k + fr.length) };
+}
+const ZHREF_DEFAULT_ON = true;               // 回函 §五.1：「中譯一併改」預設勾選
+let ZHREF_TOUCHED = false;                   // 使用者在本次開框動過勾選＝保留他的選擇
+function zhRefCur() {
+  const s = editSlot;
+  if (!s || !(s.mode === 'leaf' || s.mode === 'whole') || !ENTRY) return null;
+  const sl = zhRefSlot(s.path);
+  if (!sl) return null;
+  let nv;
+  if (s.mode === 'whole') {
+    if (!WM) return null;
+    wSync();
+    nv = wholeValue(WM);
+  } else {
+    nv = $('#editnew') ? $('#editnew').value : null;
+  }
+  const sn = (ENTRY.senses || [])[sl.si];
+  const tgt = sn ? (sl.xi === null ? sn : (sn.examples || [])[sl.xi]) : null;
+  if (!tgt) return null;
+  return zhRefProposal(s.path, s.old, nv, tgt.zh, Array.isArray(tgt.zh_units) && tgt.zh_units.length > 0);
+}
+function zhRefEl() {
+  // 照「這一筆是哪一種」單選鈕寫法：<label><input> 文字</label> 同一行；放在該框之後、「備註」之前
+  let el = $('#edzhref');
+  const fix = $('#editfix');
+  if (!el && fix && fix.parentNode && document.createElement) {
+    el = document.createElement('label');
+    el.id = 'edzhref';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.id = 'edzhrefon';
+    cb.addEventListener('change', () => { ZHREF_TOUCHED = true; });
+    const lb = document.createElement('span');
+    lb.id = 'edzhreflab';
+    el.appendChild(cb);
+    el.appendChild(lb);
+    fix.parentNode.insertBefore(el, fix.nextSibling);
+  }
+  return el;
+}
+function zhRefRefresh() {
+  const pr = zhRefCur();
+  const el = pr ? zhRefEl() : $('#edzhref');
+  if (!el) return pr;
+  el.style.display = pr ? '' : 'none';
+  if (!pr) return pr;
+  const cb = $('#edzhrefon');
+  if (cb && !ZHREF_TOUCHED) cb.checked = ZHREF_DEFAULT_ON;
+  const lb = $('#edzhreflab');
+  if (lb) lb.textContent = ` 中譯一併改：${pr.before} → ${pr.after}`;
+  return pr;
+}
+function zhRefReset() {
+  ZHREF_TOUCHED = false;
+  const el = $('#edzhref');
+  if (el) el.style.display = 'none';
+  zhRefRefresh();
+}
+// 送出時：勾著且提議仍成立 ⇒ 回傳要掛到 op 上的 `zh`；否則 null
+function zhRefForSend() {
+  const pr = zhRefCur();
+  const cb = $('#edzhrefon');
+  if (!pr || !cb || !cb.checked) return null;
+  return { path: pr.path, from: pr.from, to: pr.to, before: pr.before };
 }
 
 // ── 送出 ───────────────────────────────────────────────────────────────────
@@ -2554,6 +2669,8 @@ async function submitEdit() {
     if (b.err) { $('#edithint').textContent = b.err; return; }
     op = b.op;
     after = (s.mode === 'syl') ? tokDisp(op.new) : (s.mode === 'whole') ? op.new.t : String(op.new);
+    const zr = zhRefForSend();                     // C675（U407）：勾「中譯一併改」＝op 多帶 zh
+    if (zr) op = Object.assign({}, op, { zh: zr });
   }
   // 「原書印面本身有誤」永遠走裁決（定案 §二 12）——不是快車道，但 op 照送：
   //   站主看得到機器可讀的改法，只是不自動套。
@@ -3671,6 +3788,7 @@ const FB_WHY_TEXT = {                             // why_not.code → 卡面白�
   stale: '改法已套不上',
   hold: '被現行檢查擋下（驗證不過、待處理）',
   blocked: '被現行檢查擋下',
+  partner: '已轉夥伴端',                        // C675（U406；M083_X6 §四）：書影類＝團隊在站面改不了
 };
 function fbWhyText(w) {
   if (!w || typeof w !== 'object') return '';
@@ -4333,6 +4451,10 @@ async function init() {
   // ── C324：團隊登入與三種編輯器的接線 ──
   if ($('#teambtn')) $('#teambtn').addEventListener('click', teamToggle);
   if ($('#edwtext')) wBind();                  // C338：整葉注音編輯器
+  if ($('#editbox')) {                         // C675（U407）：框內任何輸入／點按後重算「中譯一併改」提議
+    $('#editbox').addEventListener('input', ev => { if (!ev.target || ev.target.id !== 'edzhrefon') zhRefRefresh(); });
+    $('#editbox').addEventListener('click', ev => { if (!ev.target || ev.target.id !== 'edzhrefon') zhRefRefresh(); });
+  }
   if ($('#edsyms')) {
     $('#edsyms').addEventListener('click', ev => {
       const b = ev.target.closest('.symbtn');
