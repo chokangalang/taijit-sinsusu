@@ -15,6 +15,13 @@ function stripDia(s) {
   return s.normalize('NFD').replace(/[̀-ͯ͘]/g, '')
           .replace(/ⁿ/g, 'n').toLowerCase();
 }
+// 表頭比對鍵（U413，站主 M083_X6 §七；C680）：去調純字母形，ⁿ→nn、o͘→oo、去連字號／空白／數字
+// ＝與 export plain_poj、內文索引 pj 純字母形同規（DESIGN_SEARCH §4.3）。index.json 之 poj_plain
+// 濾掉 ⁿ 與 o͘ 之點（thiⁿ→thi）＝表頭不再用它比對，改由 e.poj 現算（entryHeadPlain 快取）。
+function headPlain(s) {
+  return String(s || '').toLowerCase().normalize('NFD')
+          .replace(/͘/g, 'o').replace(/ⁿ/g, 'nn').replace(/[^a-z]/g, '');
+}
 function normKanaQ(s) {
   return hira2kata(s).replace(/[·̄̅\s0-9a-zA-Z\-ー]/g, '').replace(/ヰ/g, 'イ').replace(/ヱ/g, 'エ').replace(/ヤ/g, 'ア'); // ヰ視同イ（2026-07-22）；ヱ視同エ（2026-08-12 K248th，查詢端漏補、M025 補齊）；ヤ視同ア（M025 2026-09-10）——與 export kana_norm 同步
 }
@@ -122,7 +129,7 @@ function parseIdQuery(qRaw) {
 function buildQueryCtx(qRaw) {
   const q = qRaw.trim();
   const ctx = { q: q, idQ: null, cjk: false, kana: false, latin: false,
-                qk: '', qplain: '', qToks: [], toned: false };
+                qk: '', qplain: '', qhead: '', qToks: [], toned: false };
   if (!q) return ctx;
   ctx.idQ = parseIdQuery(q);
   ctx.cjk = hasCJK(q);
@@ -130,7 +137,8 @@ function buildQueryCtx(qRaw) {
   ctx.latin = hasLatinLoose(q);
   if (ctx.kana) ctx.qk = normKanaQ(q);
   if (ctx.latin) {
-    ctx.qplain = stripDia(q).replace(/[^a-z]/g, '');
+    ctx.qplain = stripDia(q).replace(/[^a-z]/g, '');   // 內文組用（U384 定；不動）
+    ctx.qhead = headPlain(q);                          // 條目組（表頭）用（U413）
     ctx.qToks = canonToks(q);
     ctx.toned = ctx.qToks.length > 0 && ctx.qToks.some(t => t.expl);
   }
@@ -141,6 +149,11 @@ function buildQueryCtx(qRaw) {
 function entryToks(e) {
   if (!e._toks) e._toks = canonToks(e.poj_ascii || '');
   return e._toks;
+}
+// 索引條目快取表頭比對鍵（U413）
+function entryHeadPlain(e) {
+  if (e._hp === undefined) e._hp = headPlain(e.poj);
+  return e._hp;
 }
 
 /* ── 詞組形式搜尋（DESIGN_SEARCH §5） ── */
@@ -359,7 +372,7 @@ function matchEntry(e, ctx, mode) {
         }
       } else {
         if (e.poj.normalize('NFC') === qlow.normalize('NFC') ||
-            stripDia(e.poj).replace(/-/g, '') === stripDia(qlow).replace(/-/g, '')) {
+            (ctx.qhead && entryHeadPlain(e) === ctx.qhead)) {   // U413：thinn＝thiⁿ、oo＝o͘
           return { tier: 5, other: false };
         }
       }
@@ -387,9 +400,10 @@ function matchEntry(e, ctx, mode) {
         if (r.kind === 'strict') take(r.at === 0 ? 4 : 3);
         else take(1, true);
       }
-    } else if (ctx.qplain) {
-      if (e.poj_plain.startsWith(ctx.qplain)) take(4);
-      else if (e.poj_plain.includes(ctx.qplain)) take(3);
+    } else if (ctx.qhead) {                          // U413：表頭與內文同規（ⁿ→nn、o͘→oo）
+      const hp = entryHeadPlain(e);
+      if (hp.startsWith(ctx.qhead)) take(4);
+      else if (hp.includes(ctx.qhead)) take(3);
     }
   }
   return best;
@@ -899,6 +913,7 @@ if (typeof globalThis !== 'undefined') {
                               seqMatch: seqMatch, parseIdQuery: parseIdQuery,
                               buildQueryCtx: buildQueryCtx, matchEntry: matchEntry,
                               stripDia: stripDia, isBlankKanji: isBlankKanji, mixKanjiParts: mixKanjiParts,
+                              headPlain: headPlain,
                               parseFormQuery: parseFormQuery, expandIterK: expandIterK,
                               formMatch: formMatch, contentWeight: contentWeight,
                               contentBadge: contentBadge, contentScan: contentScan,
