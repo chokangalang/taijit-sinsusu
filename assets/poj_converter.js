@@ -4,7 +4,7 @@
 // 提供：parsePoj / pojToKana / kanaToPoj
 // 引擎版本戳（修法三 2026-08-01 起）：與 v2_redo/kana_poj.py 及各內嵌副本必須同值；
 // export_site_data.py 上站複製前對版靠它。改引擎規則＝同批改所有副本＋此戳。
-const ENGINE_VERSION = '2026-12-07';   // U374（C629 Py；C641 U386 JS 同步）：イ段＋アヌ／アツ 不收（U374-IAN／U374-IAT）；前版 2026-09-10 M025：ヤ 照印入資料、轉換視同ア（鏡像 ヰ→イ／ヱ→エ；p0959-1-01 シヤウ2 白名單退場）；前版 F1（M008 校對收尾）：F1-DUPVOW 疊母音非法＋F1-LONE 單獨假名限母音(底字)/ンム；與 kana_poj.py 同步
+const ENGINE_VERSION = '2026-12-16';   // M084：調號位置改照維基〈白話字〉調號標記規則（例外清單 oai／oan／oat／oah／oak／oang 標 a、oeh 標 e，其餘 o＞e＞a＞u＞i；泉腔 ir／er 不處理；實際變動＝auh／auⁿh 帶調者改標 a）；前版 2026-12-07 U374（C629 Py；C641 U386 JS 同步）：イ段＋アヌ／アツ 不收（U374-IAN／U374-IAT）；前版 2026-09-10 M025：ヤ 照印入資料、轉換視同ア（鏡像 ヰ→イ／ヱ→エ；p0959-1-01 シヤウ2 白名單退場）；前版 F1（M008 校對收尾）：F1-DUPVOW 疊母音非法＋F1-LONE 單獨假名限母音(底字)/ンム；與 kana_poj.py 同步
 const OV = {
   '':   {'a':'ア','i':'イ','u':'ウ','e':'エ','o':'ヲ','oo':'オ','ir':'ウ̄','er':'オ̄'},
   'k':  {'a':'カ','i':'キ','u':'ク','e':'ケ','o':'コ','oo':'コ'},
@@ -211,7 +211,63 @@ function k2pTokenize(kana) {
   return tokens;
 }
 
-function k2pAttachTone(syl, tone, vowels, final, onset) {
+// ── M084（2026-12-16 站主裁）：調號位置照維基〈白話字〉「調號標記規則」（與 v2_redo/kana_poj.py 同批改）──
+//   第 1、4 調不標。維基第 4 條讀成「第 4、8 兩調只有第 8 調標號」，不規定位置。
+//   先看例外清單（看到就標）：韻母照實際拼法排成字串——母音字母＋韻尾字母，ⁿ 留在它實際的位置，
+//     o͘ 的點與調號不計——出現 oai／oan／oat／oah／oak／oang 標 a，出現 oeh 標 e。
+//     oak、oang 為站主補列（oang 已被 oan 涵蓋，列出供人讀）。
+//   其餘依 o＞e＞a＞u＞i 取第一個出現的母音字母（o͘ 視同 o）。
+//   ⁿ 夾在中間時字串不連續、不算例外：oannh8＝o̍aⁿh、oennh8＝o̍eⁿh（站主於信望愛實測）。
+//   不處理、輸出不變者走 k2pAttachToneLegacy：含泉腔母音 ir／er 者；成節鼻音（vowels 為空）；
+//     未傳 vowels 之舊路徑。
+const TONE_EXC_A = ['oai', 'oan', 'oat', 'oah', 'oak', 'oang'];
+const TONE_EXC_E = ['oeh'];
+const TONE_ORDER = ['o', 'e', 'a', 'u', 'i'];
+const QUAN_VOWELS = ['ir', 'er'];
+const NASAL_SIGN = '\u207f';
+
+function k2pToneTarget(vowels, final, nasalN) {
+  // 回傳要標調號之母音在 vowels 內之索引（vowels 不含 ir／er、不為空）。
+  // nasalN＝該音節實際寫出 ⁿ（聲母為 m／n／ng 時不寫，傳 false）。
+  const letters = vowels.map(v => v === 'oo' ? 'o' : v);
+  const body = letters.join('');
+  const fin = final || '';
+  let rime;
+  if (nasalN) rime = (fin === 'h') ? body + NASAL_SIGN + fin : body + fin + NASAL_SIGN;
+  else rime = body + fin;
+  for (const exc of TONE_EXC_A.concat(TONE_EXC_E)) {
+    const k = rime.indexOf(exc);
+    if (k >= 0 && k + 1 < letters.length) return k + 1;
+  }
+  for (const ch of TONE_ORDER) {
+    const i = letters.indexOf(ch);
+    if (i >= 0) return i;
+  }
+  return 0;
+}
+
+function k2pAttachTone(syl, tone, vowels, final, onset, nasalN) {
+  if (!vowels || vowels.length === 0 || vowels.some(v => QUAN_VOWELS.includes(v))) {
+    return k2pAttachToneLegacy(syl, tone, vowels, final, onset);
+  }
+  if (tone === 1 || tone === 4) return syl;
+  const M = {2:'́', 3:'̀', 5:'̂', 7:'̄', 8:'̍'};
+  const mark = M[tone];
+  if (!mark) return syl;
+  const targetIdx = k2pToneTarget(vowels, final, !!nasalN);
+  let cursor = (onset || '').length;
+  let pos = -1;
+  for (let i = 0; i < vowels.length; i++) {
+    if (i === targetIdx) { pos = cursor; break; }
+    if (vowels[i] === 'oo') cursor += (syl.charAt(cursor+1) === '\u0358') ? 2 : 1;
+    else cursor += 1;
+  }
+  if (pos < 0) return syl;
+  return syl.slice(0, pos+1) + mark + syl.slice(pos+1);
+}
+
+// M084 前之定位邏輯，原樣保留：供泉腔母音、成節鼻音、未傳 vowels 之舊路徑使用，並供測試對照新舊。
+function k2pAttachToneLegacy(syl, tone, vowels, final, onset) {
   if (tone === 1 || tone === 4) return syl;
   const M = {2:'́', 3:'̀', 5:'̂', 7:'̄', 8:'̍'};
   const mark = M[tone];
@@ -265,14 +321,14 @@ function k2pProduct(arrs) {
   return out;
 }
 
-function k2pBuild(onset, vowels, final, tone, useOForOO) {
+function k2pBuild(onset, vowels, final, tone, useOForOO, nasalN) {
   let syl = onset;
   for (const v of vowels) {
     if (v === 'oo') syl += (useOForOO ? 'o' : 'o͘');
     else syl += v;
   }
   if (final) syl += final;
-  return k2pAttachTone(syl, tone, vowels, final, onset);
+  return k2pAttachTone(syl, tone, vowels, final, onset, nasalN);
 }
 
 function k2pBuildAscii(onset, vowels, final, tone, nasal, useOForOO) {
@@ -420,7 +476,7 @@ function kanaToPojDiag(kanaStr) {
           const useOForOO = (final === 'ng' || final === 'p' || final === 'k');
           // ガ行假名＋鼻音n → ng聲母（2026-07-22 裁決；g 的鼻音化即 ng，POJ 不寫 ⁿ）
           const effOnset = (nasal && onset === 'g') ? 'ng' : onset;
-          let display = k2pBuild(effOnset, vowels, final, tone, useOForOO);
+          let display = k2pBuild(effOnset, vowels, final, tone, useOForOO, !!(nasal && !NASAL_ONSETS.includes(effOnset)));
           const ascii = k2pBuildAscii(effOnset, vowels, final, tone, nasal, useOForOO);
           // J138-1（2026-07-27）：ⁿ 寫在入聲尾 -h 之前（i̍ⁿh，非 i̍hⁿ）。
           // 外部旁證：ChhoeTaigi 台日大辭典 ⁿh 484 例／hⁿ 0 例
@@ -477,7 +533,7 @@ function kanaToPojDiag(kanaStr) {
             if (vowels.some((v, i) => i >= 2 && v === vowels[i-1] && v === vowels[i-2])) continue;
             if (ooNucleusBad(vowels, final)) continue;
             const useOForOO = (final === 'ng' || final === 'p' || final === 'k');
-            const display = k2pBuild('ng', vowels, final, tone, useOForOO);
+            const display = k2pBuild('ng', vowels, final, tone, useOForOO, false);
             const ascii = k2pBuildAscii('ng', vowels, final, tone, nasal, useOForOO);
             candidates.push({display, ascii, onset:'ng', vowels, final});
           }
