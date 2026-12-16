@@ -1,1 +1,1 @@
-{"page":"p0762","v":"tjss-open-cards-v1","cards":[{"id":"B1","line":"3c","entry":"p0762-2-04","field":"s0.ex1.twR[11] 也 調記/鼻音","path":"senses[0].examples[0].tw_ruby[11]","plain":"「也」的調記、鼻音：AI 判讀值 イア7（iā），兩次判讀不一致，先用其中一個值，請對照書影確認。","options":[{"value":"イア2","kana":"イア2","poj":"iá","why":"本書字庫（也）實收、ChhoeTaigi（也）收錄"},{"value":"ア2","kana":"ア2","poj":"á","why":"本書字庫（也）實收、ChhoeTaigi（也）收錄"},{"value":"イア1n","kana":"イア1n","poj":"iaⁿ","why":"複驗棄權之 best（AI 印面判讀值）"}],"kind":"裁決","engine_version":"2026-09-10"}]}
+{"page":"p0762","v":"tjss-open-cards-v1","cards":[]}
