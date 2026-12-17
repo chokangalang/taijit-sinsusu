@@ -137,8 +137,8 @@ function buildQueryCtx(qRaw) {
   ctx.latin = hasLatinLoose(q);
   if (ctx.kana) ctx.qk = normKanaQ(q);
   if (ctx.latin) {
-    ctx.qplain = stripDia(q).replace(/[^a-z]/g, '');   // 內文組用（U384 定；不動）
-    ctx.qhead = headPlain(q);                          // 條目組（表頭）用（U413）
+    ctx.qplain = stripDia(q).replace(/[^a-z]/g, '');   // 詞形模式片段比對（formSpanMatch）用；舊規 ⁿ→n，不動
+    ctx.qhead = headPlain(q);                          // 條目組（表頭，U413）＋內文組（U421）用
     ctx.qToks = canonToks(q);
     ctx.toned = ctx.qToks.length > 0 && ctx.qToks.some(t => t.expl);
   }
@@ -250,9 +250,11 @@ function contentScan(ce, ctx) {
     }
     return out;
   }
-  if (ctx.latin && ctx.qplain) {
+  // U421（站主 M083_X8 §三；C694）：查詢鍵與表頭同規（headPlain：ⁿ→nn、o͘→oo）＝與 row[2]（export plain_poj）同一規則；
+  // 修前用 qplain（ⁿ→單 n、o͘ 之點濾掉）＝查 thiⁿ 誤中 ìn-thīn、查 o͘ 等於查 o
+  if (ctx.latin && ctx.qhead) {
     for (const row of ce.pj || []) {
-      if ((row[2] || '').indexOf(ctx.qplain) >= 0) {
+      if ((row[2] || '').indexOf(ctx.qhead) >= 0) {
         take({ field: 'pj', tag: row[0], text: row[1], pos: -1, len: 0,
                w: contentWeight('pj', row[0]) });
       }
