@@ -144,12 +144,14 @@ const OPT_COLS = ['turnstile', 'card_id'];
 //     **只有審核者鑰匙能成立**：鑰匙→TEAM_TOKENS 的 name→name 在 REVIEWER_NAMES 內；否則 403 `not-reviewer`、不入列。
 //     ⇒ 下游信任規則：D1 裡 `cat='審核裁定'` 的列＝必由審核者鑰匙送出（站主機看不到名單也判得了）。
 //   · 審核者名單（癸）＝下面這個常數，以 TEAM_TOKENS 的 **name** 為鍵（C585 操作者裁：放碼內、不另設 Cloudflare 變數；
-//     改名單＝PR＋推 web，版控查得到誰何時加減）。站主不在名單（M077 Q10）。空陣列＝無審核者＝兩鈕的件一律 403。
+//     改名單＝PR＋推 web，版控查得到誰何時加減）。空陣列＝無審核者＝兩鈕的件一律 403。
+//     C738（操作者 2026-12-24 裁）：名單增為三人，權限相同、先裁者為準。`KoaOng` 即站主，2026-12-24 經操作者以 LINE 取得
+//     本人同意＝取代 M077 Q10／癸「站主不在名單」之原定案。名字逐字照 TEAM_TOKENS 的 name，大小寫不合＝不是審核者。
 export const CARD_REF_PREFIX = 'fb:';
 export const CARD_REF_RE = /^fb:[1-9][0-9]{0,11}$/;
 export const CAT_NO_CHANGE = '卡不改';
 export const CAT_REVIEW = '審核裁定';
-export const REVIEWER_NAMES = ['tzuhua'];
+export const REVIEWER_NAMES = ['tzuhua', 'blues', 'KoaOng'];
 
 export function isReviewerName(name, list) {
   const l = list || REVIEWER_NAMES;

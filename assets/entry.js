@@ -3492,6 +3492,13 @@ async function rerender() {
   await loadPatches();
   paintCards();                          // M072（C463）：裁決卡記號（團隊模式限定）
   paintFb();                             // C591（U316 第 5 支）：回報卡記號（團隊模式＋有資料才畫）
+  paintRec();                            // C738：錄音鈕（團隊模式限定）
+}
+
+// C738：團隊錄音（全部邏輯在 `assets/recorder.js`；那支沒載到＝沒有錄音鈕，其他功能不受影響）
+function paintRec() {
+  const rec = (typeof window !== 'undefined') && window.tjssRecorder;
+  if (TEAM.on && rec) rec.mount({ root: $('#entry'), entry: ENTRY, team: TEAM });
 }
 
 // ══ M072／U261（C463）：裁決卡上站——開放卡記號、hover 一鍵結卡 ═══════════════════════════════
@@ -4374,6 +4381,7 @@ async function init() {
   await loadPatches();                   // C324：疊加層（定案 §二 14）——對所有人可見，含 queued
   paintCards();                          // M072（C463）：裁決卡記號（團隊模式限定）
   paintFb();                             // C591：回報卡記號（團隊模式限定）
+  paintRec();                            // C738：錄音鈕（團隊模式限定）
 
   root.addEventListener('click', ev => {
     if (deferRefClick(ev)) return;       // C335（U124）：團隊模式互見連結延後跳頁
