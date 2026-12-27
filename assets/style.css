@@ -604,14 +604,15 @@ body.team #reportbox .teamonly { display: inline-flex !important; }
 .cmtlist .cmttext { font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
 .cmtlist .cmtcited { font-size: 12px; color: #fff; background: var(--badge); border-radius: 4px; padding: 0 6px; }
 
-/* C738：團隊錄音（團隊模式限定；assets/recorder.js 產生） */
+/* C738：團隊錄音（assets/recorder.js 產生；C745 起一般讀者有播放鈕） */
 .recbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 10px; font-size: 13px; }
 .recbar[data-rec^="s"] { margin-left: 30px; }        /* 例句：對齊上面那句的本文 */
 .recbtn { font: inherit; font-size: 13px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 14px;
   background: #fff; color: var(--ink); cursor: pointer; }
 .recbtn:hover { background: #f4efe4; }
 .recbtn:disabled { opacity: .45; cursor: default; }
-.recbtn.rec, .recbtn.stop { color: #a3261c; border-color: #dba9a3; }
+.recbtn.rec, .recbtn.stop, .recbtn.del { color: #a3261c; border-color: #dba9a3; }
+.recbtn.sure { background: #a3261c; color: #fff; }
 .recbtn.send, .recbtn.approve, .recbtn.restore, .recbtn.confirm { color: #2f6b3a; border-color: #a9c9ae; }
 .recbtn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .recmsg { color: var(--sub); }

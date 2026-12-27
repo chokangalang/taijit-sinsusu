@@ -1,13 +1,14 @@
 // /api/recording — 團隊錄音（C738；規格＝操作者 2026-12-18 裁定六條、2026-12-25 准之計畫）
 //   詞目發音（槽 `head`）＋例句朗讀（槽 `s<義>.e<例>`，皆 0 起算、同站面 `senses[i].examples[j]`）。
 //
-//   GET  ?eid=<條目>            → 該條錄音清單：一般夥伴＝上線版＋自己待審的；審核者＝四種狀態全部
+//   GET  ?eid=<條目>            → 該條錄音清單：一般讀者（沒有鑰匙）＝上線版、只給播放所需四欄；一般夥伴＝上線版＋自己待審的；審核者＝五種狀態全部
 //   GET  ?list=<狀態>&offset=   → 審核清單（只限審核者；一頁 PAGE_SIZE 筆）
 //   GET  ?audio=<錄音 id>       → 音檔（可聽範圍同第一項；沒有權限與不存在回同一個 404）
 //   POST multipart              → 送出錄音（id、eid、slot、text_snap、audio）；一律待審
-//   PATCH {id, action, …}       → 審核動作（只限審核者；見 ACTIONS）
+//   PATCH {id, action, …}       → 審核動作（只限審核者；見 ACTIONS）；`withdraw`＝錄音者刪自己待審中的（C745）
 //
-// ⚠ 鑰匙**只收 `Authorization: Bearer`**，不收網址參數（網址會落進存取紀錄）；回應一律 `no-store`。
+// ⚠ 鑰匙**只收 `Authorization: Bearer`**，不收網址參數（網址會落進存取紀錄）；回應一律 `no-store`，
+//   唯一例外＝一般讀者取上線版音檔（留在他自己的瀏覽器一天，省請求；下架後清單就不再給編號）。
 // ⚠ 音檔放**私有** R2 桶（綁定名 `AUDIO`），只從這裡驗過身分才送出；公開的書影桶不可放錄音（未審的會外流）。
 // ⚠ 綁定或資料表不在＝503（`no-binding`／`no-table`），前端據此不顯示錄音鈕；其他端點不受影響。
 // 綁定需求：D1 `DB`（表 `recordings` 12 欄，見外層清單〈Cloudflare_錄音後台三件〉）＋R2 `AUDIO`＋Secret `TEAM_TOKENS`。
@@ -15,10 +16,11 @@
 import { teamNameFor, bearer, json, isReviewerName } from './feedback.js';
 
 // 開放給一般讀者之開關。前端 `assets/recorder.js` 有同名常數，兩邊必須同值（`test_recorder.py` 驗）。
-//   開＝沒有鑰匙者也能查、能聽**上線版**；送出與審核仍要鑰匙。
-export const REC_PUBLIC = false;
+//   開＝沒有鑰匙者也能查、能聽**上線版**；送出與審核仍要鑰匙。C745（U457；站主 M093_X1 §二.2）起開。
+export const REC_PUBLIC = true;
 
-export const STATUSES = ['pending', 'live', 'replaced', 'rejected'];
+// `withdrawn`＝錄音者自刪（C745／U458）：只隱藏、R2 檔不刪；審核者仍聽得到，不能恢復。
+export const STATUSES = ['pending', 'live', 'replaced', 'rejected', 'withdrawn'];
 export const SAMPLE_RATE = 16000;
 export const MAX_MS = 60000;
 export const MIN_MS = 200;
@@ -31,7 +33,7 @@ export const ID_RE = /^[0-9a-f]{32}$/;
 export const EID_RE = /^p\d{4}-[\w-]{1,40}$/;
 export const SLOT_RE = /^(?:head|s(?:0|[1-9]\d?)\.e(?:0|[1-9]\d?))$/;
 
-// 動作 → 可由哪些狀態來、變成什麼。`to: 'live'` 者會把同槽舊上線版一併轉走。
+// 審核動作 → 可由哪些狀態來、變成什麼（自刪不在這裡：權限不同，見 `withdraw`）。`to: 'live'` 者會把同槽舊上線版一併轉走。
 export const ACTIONS = {
   approve: { from: ['pending', 'rejected'], to: 'live' },   // 通過；退回按錯也可改為通過
   reject: { from: ['pending'], to: 'rejected' },            // 退回（音檔不刪）
@@ -41,7 +43,9 @@ export const ACTIONS = {
 };
 
 const COLS = 'id, eid, slot, reporter, status, created, reviewed_by, reviewed_at, dur_ms, text_snap';
+const PUB_COLS = 'id, slot, status, text_snap';           // 給一般讀者的欄：不含任何人名與時間
 const NO_STORE = { 'cache-control': 'no-store' };
+const PUB_AUDIO = { 'cache-control': 'private, max-age=86400' };
 const reply = (obj, status = 200) => json(obj, status, NO_STORE);
 
 export function isMissingTableErr(e) {
@@ -99,6 +103,10 @@ export async function onRequestGet({ request, env }) {
 
 async function getEntry(env, who, eid) {
   if (!EID_RE.test(eid)) return reply({ ok: false, err: 'bad-eid' }, 400);
+  if (!who.name) {
+    const rs = await env.DB.prepare('SELECT ' + PUB_COLS + " FROM recordings WHERE eid = ? AND status = 'live'").bind(eid).all();
+    return reply({ ok: true, items: rs.results || [] });
+  }
   const st = who.reviewer
     ? env.DB.prepare('SELECT ' + COLS + ' FROM recordings WHERE eid = ? ORDER BY created DESC, id').bind(eid)
     : env.DB.prepare('SELECT ' + COLS + " FROM recordings WHERE eid = ? AND status IN ('live','pending')"
@@ -135,7 +143,7 @@ async function getAudio(env, who, id) {
     return gone();
   }
   return new Response(obj.body, {
-    headers: Object.assign({ 'content-type': 'audio/wav', 'x-content-type-options': 'nosniff' }, NO_STORE),
+    headers: Object.assign({ 'content-type': 'audio/wav', 'x-content-type-options': 'nosniff' }, who.name ? NO_STORE : PUB_AUDIO),
   });
 }
 
@@ -192,10 +200,20 @@ export async function onRequestPost({ request, env }) {
   });
 }
 
+// 錄音者刪自己待審中的（C745／U458；站主 M093_X1 §二.3）。審核者也只能刪自己的，別人的用「退回」。
+//   不是自己的與不存在回同一個 404（不洩漏有沒有這份）。寫入時再驗一次「還是待審」＝與「通過」同時按只有一個成功。
+async function withdraw(env, who, id) {
+  const row = await rowById(env, id);
+  if (!row || row.reporter !== who.name) return reply({ ok: false, err: 'not-found' }, 404);
+  if (row.status !== 'pending') return reply({ ok: false, err: 'stale' }, 409);
+  const r = await env.DB.prepare("UPDATE recordings SET status = 'withdrawn', reviewed_by = ?, reviewed_at = datetime('now')"
+    + " WHERE id = ? AND reporter = ? AND status = 'pending'").bind(who.name, id, who.name).run();
+  return r.meta.changes ? reply({ ok: true, id, status: 'withdrawn' }) : reply({ ok: false, err: 'stale' }, 409);
+}
+
 export async function onRequestPatch({ request, env }) {
   const who = whoIs(env, request);
   if (!who.name) return reply({ ok: false, err: 'unauthorized' }, 401);
-  if (!who.reviewer) return reply({ ok: false, err: 'not-reviewer' }, 403);
   return guard('PATCH', env, async () => {
     const raw = await request.text();
     if (raw.length > 8192) return reply({ ok: false, err: 'too-large' }, 413);
@@ -203,8 +221,11 @@ export async function onRequestPatch({ request, env }) {
     try { b = JSON.parse(raw); } catch (e) { b = null; }
     if (!b || typeof b !== 'object') return reply({ ok: false, err: 'bad-json' }, 400);
     const id = String(b.id || '');
+    const own = b.action === 'withdraw';                              // 唯一放寬給非審核者的動作
+    if (!own && !who.reviewer) return reply({ ok: false, err: 'not-reviewer' }, 403);
     const act = Object.prototype.hasOwnProperty.call(ACTIONS, b.action) ? ACTIONS[b.action] : null;
     if (!ID_RE.test(id)) return reply({ ok: false, err: 'bad-id' }, 400);
+    if (own) return withdraw(env, who, id);
     if (!act) return reply({ ok: false, err: 'bad-action' }, 400);
     const row = await rowById(env, id);
     if (!row) return reply({ ok: false, err: 'not-found' }, 404);

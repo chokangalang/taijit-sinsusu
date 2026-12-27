@@ -1,5 +1,5 @@
 // recorder.js — C738：團隊錄音（詞目發音＋例句朗讀）。規格＝操作者 2026-12-18 裁定六條、2026-12-25 准之計畫。
-// ・詞條頁：`entry.js` 畫好頁面後呼 `tjssRecorder.mount({root, entry, team})`；沒登入團隊＝不呼＝零按鈕、零請求。
+// ・詞條頁：`entry.js` 畫好頁面後呼 `tjssRecorder.mount({root, entry, team})`；一般讀者只看得到上線版的播放鈕（C745／U457）。
 // ・待處理頁（pending.html）：有 `#reclist` 才動；審核者才看得到清單。
 // ・後台沒設好（503）、鑰匙無效、連不上＝不顯示任何錄音鈕，詞條頁其他功能不受影響。
 // ・錄音只在瀏覽器裡處理：錄 → 剪空白 → 試聽 → 按「送出」才上傳（WAV、單聲道、16 kHz）。
@@ -8,7 +8,7 @@
   'use strict';
 
   // 開放給一般讀者之開關；`functions/api/recording.js` 有同名常數，兩邊必須同值（`test_recorder.py` 驗）。
-  var REC_PUBLIC = false;
+  var REC_PUBLIC = true;
   var API = '/api/recording';
   var KEY = 'tjss_team_token';                  // ＝entry.js TEAM_KEY
   var SR = 16000;
@@ -130,8 +130,9 @@
   }
   function fmtSec(ms) { return (Math.round(ms / 100) / 10).toFixed(1) + ' 秒'; }
 
-  var ST_NAME = { pending: '待審', live: '上線版', replaced: '被換掉', rejected: '退回' };
-  var ACTS = {                                   // 狀態 → 審核者可按的鈕
+  var ST_NAME = { pending: '待審', live: '上線版', replaced: '被換掉', rejected: '退回', withdrawn: '自刪' };
+  var ST_ORDER = ['pending', 'live', 'replaced', 'rejected', 'withdrawn'];
+  var ACTS = {                                   // 狀態 → 審核者可按的鈕（自刪＝錄音者自己的決定，只能聽）
     pending: [['approve', '通過'], ['reject', '退回']],
     live: [['takedown', '下架']],
     replaced: [['restore', '恢復']],
@@ -205,7 +206,7 @@
   }
   function audioUrl(id) {
     if (urls[id]) return Promise.resolve(urls[id]);
-    return fetch(API + '?audio=' + id, { headers: token ? { Authorization: 'Bearer ' + token } : {}, cache: 'no-store' })
+    return fetch(API + '?audio=' + id, { headers: token ? { Authorization: 'Bearer ' + token } : {}, cache: token ? 'no-store' : 'default' })
       .then(function (r) {
         if (!r.ok) { var e = new Error('audio'); e.recMsg = r.status === 404 ? ERR['not-found'] : errText(null); throw e; }
         return r.blob();
@@ -238,7 +239,7 @@
 
   // ══ 錄音 ═════════════════════════════════════════════════════════════════════
   // take＝{slot, phase: 'ask'｜'rec'｜'work'｜'ready'｜'send', …}；一次只有一段（麥克風只有一支）
-  var S = null;                                  // {root, entry, slots, items, me, reviewer, open: {}, msg: {}, take}
+  var S = null;                                  // {root, entry, slots, items, me, reviewer, open: {}, msg: {}, ask: {}, take}
   function newId() {
     var a = crypto.getRandomValues(new Uint8Array(16)), s = '';
     for (var i = 0; i < 16; i++) s += (a[i] < 16 ? '0' : '') + a[i].toString(16);
@@ -390,7 +391,7 @@
       row.appendChild(w);
       if (it.status === 'live') act('confirm', '仍適用', { text_snap: snap });
     }
-    if (it.reviewed_by) row.title = it.reviewed_by + ' 審於 ' + fmtWhen(it.reviewed_at);
+    if (it.reviewed_by) row.title = it.reviewed_by + (it.status === 'withdrawn' ? ' 自刪於 ' : ' 審於 ') + fmtWhen(it.reviewed_at);
     return row;
   }
   function hostOf(info) {                        // 錄音列排在哪個元素後面
@@ -411,7 +412,7 @@
     var live = its.filter(function (x) { return x.status === 'live'; })[0];
     if (live) {
       if (live.text_snap === info.snap || S.reviewer) bar.appendChild(playBtn(live.id, '播放', null, say));
-      if (live.text_snap !== info.snap) bar.appendChild(el('span', 'recwarn', '錄音待確認（原文改過）'));
+      if (live.text_snap !== info.snap && S.me) bar.appendChild(el('span', 'recwarn', '錄音待確認（原文改過）'));
     }
     if (!mine && S.me) {
       var rb = btn('● 錄音', 'rec', function () { startRec(slot); });
@@ -420,6 +421,7 @@
     }
     its.filter(function (x) { return x.status === 'pending' && x.reporter === S.me; }).forEach(function (x) {
       bar.appendChild(playBtn(x.id, '我的待審', null, say));
+      ownDelete(bar, x, slot);
     });
     if (S.reviewer && its.length) {
       bar.appendChild(btn('全部錄音 ' + its.length + (S.open[slot] ? ' ▴' : ' ▾'), 'all', function () {
@@ -431,7 +433,7 @@
     if (mine) bar.appendChild(takePanel(t));
     if (S.reviewer && S.open[slot]) {
       var box = el('div', 'recall');
-      ['pending', 'live', 'replaced', 'rejected'].forEach(function (st) {
+      ST_ORDER.forEach(function (st) {
         its.filter(function (x) { return x.status === st; }).forEach(function (x) {
           box.appendChild(recRow(x, info.snap, { say: say, act: function (body) {
             review(body, slot, function (m) { S.msg[slot] = m; }).then(load);
@@ -440,7 +442,18 @@
       });
       bar.appendChild(box);
     }
-    host.insertAdjacentElement('afterend', bar);
+    if (bar.children.length) host.insertAdjacentElement('afterend', bar);   // 讀者頁面沒有錄音的地方不留空白
+  }
+  // C745（U458）：刪自己待審中的＝頁內兩段式，不用 `confirm()`（有些環境會靜默擋掉，按了沒反應）
+  function ownDelete(bar, x, slot) {
+    var ask = function (on) { S.ask[x.id] = on; paint(slot); };
+    if (!S.ask[x.id]) { bar.appendChild(btn('刪除', 'del', function () { ask(true); })); return; }
+    bar.appendChild(btn('確定刪除', 'del sure', function (b) {
+      b.disabled = true;
+      delete S.ask[x.id];
+      review({ id: x.id, action: 'withdraw' }, slot, function (m) { S.msg[slot] = m || '已刪除。'; }).then(load);
+    }));
+    bar.appendChild(btn('不刪', '', function () { ask(false); }));
   }
   function takePanel(t) {
     var p = el('div', 'rectake'), cancel = function () { dropTake(); paintAll(); };
@@ -470,7 +483,7 @@
       paintAll();
       return Promise.resolve();
     }
-    S = { root: o.root, entry: o.entry, slots: slotsOf(o.entry), items: null, me: '', reviewer: false, open: {}, msg: {}, take: null };
+    S = { root: o.root, entry: o.entry, slots: slotsOf(o.entry), items: null, me: '', reviewer: false, open: {}, msg: {}, ask: {}, take: null };
     return load();
   }
 
@@ -499,7 +512,7 @@
     box.textContent = '';
     box.appendChild(el('h2', '', '錄音審核'));
     var tabs = el('div', 'rectabs');
-    ['pending', 'live', 'replaced', 'rejected'].forEach(function (st) {
+    ST_ORDER.forEach(function (st) {
       var b = btn(ST_NAME[st] + (st === 'pending' ? ' ' + L.n : ''), st === L.status ? 'on' : '', function () {
         L.status = st; L.offset = 0; L.msg = ''; stopPlay(); loadList(box);
       });

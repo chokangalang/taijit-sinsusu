@@ -2114,8 +2114,9 @@ function sepOldOf(src, i) {
 //   陣列序＝選單鈕的排列序，不是值的順序（值的順序＝校對者照原冊依序點選）。
 //   U251（站主 M069_X5 §二）：地域註六值入白名單（白名單語義＝「腔口與地域」），接在腔名之後。
 //   U398（站主 M083_X2 §七；C654）：加第七值「南部地方」。
+//   U451（站主 M089_X1 §二.1；C742）：加第八值「安溪」。
 const DIAL_MEMBERS = ['漳', '泉', '同', '同安', '同安音', '廈', '廈門', '潮',
-  '臺北地方', '中部地方', '臺南地方', '臺中地方', '北部', '中南部', '南部地方'];
+  '臺北地方', '中部地方', '臺南地方', '臺中地方', '北部', '中南部', '南部地方', '安溪'];
 const DIAL_MANUAL_NONE = '無';
 const DIAL_SEP = '、';
 function dialOldOf(src) {
@@ -3492,13 +3493,14 @@ async function rerender() {
   await loadPatches();
   paintCards();                          // M072（C463）：裁決卡記號（團隊模式限定）
   paintFb();                             // C591（U316 第 5 支）：回報卡記號（團隊模式＋有資料才畫）
-  paintRec();                            // C738：錄音鈕（團隊模式限定）
+  paintRec();                            // C738：錄音鈕；C745：一般讀者只有播放鈕
 }
 
 // C738：團隊錄音（全部邏輯在 `assets/recorder.js`；那支沒載到＝沒有錄音鈕，其他功能不受影響）
+//   C745（U457）：一般讀者也呼；開不開放由那支的 `REC_PUBLIC` 決定
 function paintRec() {
   const rec = (typeof window !== 'undefined') && window.tjssRecorder;
-  if (TEAM.on && rec) rec.mount({ root: $('#entry'), entry: ENTRY, team: TEAM });
+  if (rec) rec.mount({ root: $('#entry'), entry: ENTRY, team: TEAM });
 }
 
 // ══ M072／U261（C463）：裁決卡上站——開放卡記號、hover 一鍵結卡 ═══════════════════════════════
@@ -4381,7 +4383,7 @@ async function init() {
   await loadPatches();                   // C324：疊加層（定案 §二 14）——對所有人可見，含 queued
   paintCards();                          // M072（C463）：裁決卡記號（團隊模式限定）
   paintFb();                             // C591：回報卡記號（團隊模式限定）
-  paintRec();                            // C738：錄音鈕（團隊模式限定）
+  paintRec();                            // C738：錄音鈕；C745：一般讀者只有播放鈕
 
   root.addEventListener('click', ev => {
     if (deferRefClick(ev)) return;       // C335（U124）：團隊模式互見連結延後跳頁
