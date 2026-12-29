@@ -1,1 +1,1 @@
-{"page":"p0656","v":"tjss-open-cards-v1","cards":[{"id":"C704-p0656-3-12","line":"skel","entry":"p0656-3-12","field":"head.kana[0]；head.kana[1]；head.kana[0]；head.kana[0]","path":"head.kana[0]","paths":["head.kana[0]","head.kana[1]"],"plain":"「水梨」有 4 處待確認：第 1 個假名「ツイ」的調號：AI 判讀值＝第 2 調；第 2 個假名「ライ」的調號：AI 判讀值＝第 5 調；第 1 個假名「ツイ」AI 看不清，請對照書影決定（調號暫記第 2 調）；第 1 個假名「ツイ」第一個字的字頂有沒有另一條短橫：AI 判讀值＝沒有","options":[{"value":"第 1 個假名「ツイ」 調 1","why":"finalize 建議值"}],"kind":"骨架","engine_version":"2026-12-16","tag":"C704"}]}
+{"page":"p0656","v":"tjss-open-cards-v1","cards":[]}
